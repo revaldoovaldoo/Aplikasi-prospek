@@ -7,6 +7,7 @@ import {
   buildTelegramMessage,
   findingSearchQueries,
   publishLeadToProspect,
+  reconcileDue,
   reconcileTelegramProspects,
   reviewCorporateScreening,
   runFindingQualifierAgent,
@@ -624,6 +625,46 @@ test("Rekonsiliasi hanya memasukkan lead terkirim yang memenuhi syarat", async (
   assert.equal(result.requeued, 1);
   assert.deepEqual(db.updates, ["eligible"]);
   assert.equal(result.notEligible, 1);
+});
+
+test("Rekonsiliasi tidak menarik kembali lead yang belum lolos gate Publish", async () => {
+  const rows = [
+    { lead_id: "partial", name: "Hotel F", contact_name: "Fani", contact_role: "Kepala Sekolah", phone: "081234567894", email: "fani@hotelf.co.id", validation_status: "partial", validation_evidence: JSON.stringify(["Nomor PIC 081234567894 tercantum bersama PIC Fani pada https://hotelf.co.id/kontak."]), screening_status: "clear", job_stage: "clarification", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
+  ];
+  const db = fakeAuditDb([], rows);
+  const result = await reconcileTelegramProspects(db, "owner-1");
+  assert.equal(result.eligibleLeadIds.length, 0);
+  assert.equal(result.requeued, 0);
+  assert.deepEqual(db.updates, []);
+  assert.equal(result.notEligible, 1);
+  assert.match(result.reasons[0].reason, /Klarifikasi belum menyatakan/);
+});
+
+test("Rekonsiliasi dibatasi 30 menit agar kuota baca D1 tidak habis", async () => {
+  const store: { at: string | null } = { at: null };
+  const db = {
+    prepare(sql: string) {
+      if (/SELECT reconcile_at/.test(sql)) {
+        return {
+          bind: () => ({
+            first: async () => (store.at ? { reconcile_at: store.at } : null),
+          }),
+        };
+      }
+      if (/INSERT INTO corporate_robot_meta/.test(sql)) {
+        return {
+          bind: (_owner: string, at: string) => {
+            store.at = at;
+            return { run: async () => ({ meta: { changes: 1 } }) };
+          },
+        };
+      }
+      throw new Error(`SQL tak terduga: ${sql}`);
+    },
+  };
+  assert.equal(await reconcileDue(db, "owner-1", new Date("2026-11-23T00:00:00Z")), true);
+  assert.equal(await reconcileDue(db, "owner-1", new Date("2026-11-23T00:10:00Z")), false);
+  assert.equal(await reconcileDue(db, "owner-1", new Date("2026-11-23T00:31:00Z")), true);
 });
 
 test("Kurir Telegram menolak lead yang belum dinyatakan valid oleh Klarifikasi", () => {

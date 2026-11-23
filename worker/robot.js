@@ -56,6 +56,12 @@ const ROBOT_MAINTENANCE_MS = 60 * 60 * 1000;
 // menit cukup untuk menghindari tabrakan tick, tetapi gate tetap diperiksa
 // ulang sepenuhnya setiap percobaan.
 const RESEARCH_RETRY_MINUTES = 10;
+// Rekonsiliasi memindai semua lead terkirim beserta job-nya. Dijalankan di
+// setiap tick, pemindaian itu menghabiskan kuota baca D1 bulanan dalam beberapa
+// hari dan membuat situs di-pause platform. Cukup sekali tiap 30 menit: antrean
+// publish tetap berjalan sendiri lewat job, rekonsiliasi hanya menarik lead yang
+// lolos gate tetapi belum pernah masuk antrean.
+const RECONCILE_MIN_INTERVAL_MS = 30 * 60 * 1000;
 const ROBOT_SCHEMA_VERSION = "3";
 const DEFAULT_TELEGRAM_PHONE = "+6285156590261";
 const MAX_APP_STATE_CHARS = 1_500_000;
@@ -1891,7 +1897,46 @@ export async function auditProspectTelegramHistory(db, ownerId) {
 }
 
 /** Requeue lead terkirim yang memenuhi syarat tetapi belum ada di Prospek. */
-export async function reconcileTelegramProspects(db, ownerId) {
+export async function reconcileDue(db, ownerId, now = new Date()) {
+  let last = null;
+  try {
+    const row = await db
+      .prepare("SELECT reconcile_at FROM corporate_robot_meta WHERE owner_id = ?")
+      .bind(ownerId)
+      .first();
+    last = row ? row.reconcile_at : null;
+  } catch {
+    try {
+      await db
+        .prepare(
+          "CREATE TABLE IF NOT EXISTS corporate_robot_meta (owner_id TEXT PRIMARY KEY, reconcile_at TEXT NOT NULL DEFAULT '')",
+        )
+        .run();
+    } catch {
+      // Tanpa tabel penanda rekonsiliasi tetap dijalankan seperti biasa.
+    }
+  }
+  const previous = Date.parse(clean(last));
+  if (Number.isFinite(previous) && now.getTime() - previous < RECONCILE_MIN_INTERVAL_MS) {
+    return false;
+  }
+  try {
+    await db
+      .prepare(
+        "INSERT INTO corporate_robot_meta (owner_id, reconcile_at) VALUES (?, ?) ON CONFLICT(owner_id) DO UPDATE SET reconcile_at = excluded.reconcile_at",
+      )
+      .bind(ownerId, now.toISOString())
+      .run();
+  } catch {
+    // Gagal menandai waktu tidak boleh menahan rekonsiliasi.
+  }
+  return true;
+}
+
+export async function reconcileTelegramProspects(db, ownerId, options = {}) {
+  if (options.throttle && !(await reconcileDue(db, ownerId))) {
+    return { skipped: true, eligibleLeadIds: [], requeued: 0 };
+  }
   const audit = await auditTelegramProspects(db, ownerId);
   if (audit.eligibleLeadIds.length === 0) return { ...audit, requeued: 0 };
   const now = nowIso();
@@ -3360,13 +3405,14 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       );
       return null;
     });
-    prospectSync = await reconcileTelegramProspects(db, ownerId).catch((error) => {
+    prospectSync = await reconcileTelegramProspects(db, ownerId, { throttle: true }).catch((error) => {
       console.error(
         "corporate_robot_prospect_reconcile_error",
         error instanceof Error ? error.message : "unknown error",
       );
       return null;
     });
+    if (prospectSync && prospectSync.skipped) prospectSync = null;
     const selectedLeadIds = (Array.isArray(options.leadIds) ? options.leadIds : [])
       .map((id) => clean(String(id || "")))
       .filter(Boolean)
