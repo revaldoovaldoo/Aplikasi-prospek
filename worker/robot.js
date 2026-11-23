@@ -1685,7 +1685,7 @@ async function readProspectCompanies(db, ownerId) {
  * Prospek yang benar-benar tersimpan. Hasilnya juga dipakai untuk menjelaskan
  * alasan lead yang tidak bisa ditambahkan.
  */
-export async function auditTelegramProspects(db, ownerId) {
+export async function auditTelegramProspects(db, ownerId, preloadedCompanies) {
   if (!ownerId) {
     return {
       telegramSent: 0,
@@ -1732,7 +1732,10 @@ export async function auditTelegramProspects(db, ownerId) {
       .all();
     sent.push(...(extra.results ?? []));
   }
-  const companies = await readProspectCompanies(db, ownerId);
+  const companies =
+    preloadedCompanies === undefined
+      ? await readProspectCompanies(db, ownerId)
+      : preloadedCompanies;
   if (!companies) {
     return {
       telegramSent: sent.length,
@@ -1817,9 +1820,12 @@ export async function auditTelegramProspects(db, ownerId) {
  * terkirim. Hasilnya membedakan data lama, antrean yang belum selesai, dan
  * Prospek yang ditulis tanpa catatan pengiriman.
  */
-export async function auditProspectTelegramHistory(db, ownerId) {
+export async function auditProspectTelegramHistory(db, ownerId, preloadedCompanies) {
   if (!ownerId) return null;
-  const companies = await readProspectCompanies(db, ownerId);
+  const companies =
+    preloadedCompanies === undefined
+      ? await readProspectCompanies(db, ownerId)
+      : preloadedCompanies;
   if (!companies) return null;
   const robotCompanies = companies.filter(isRobotProspectCompany);
   const sourceIds = [
@@ -1924,31 +1930,57 @@ export async function auditProspectTelegramHistory(db, ownerId) {
   };
 }
 
-const PROSPECT_SYNC_META_KEY = "robot_prospect_sync";
+const PROSPECT_AUDIT_META_KEY = "robot_prospect_audit";
 
-function prospectSyncMetaKey(ownerId) {
-  return `${PROSPECT_SYNC_META_KEY}:${ownerId}`;
+function prospectAuditMetaKey(ownerId) {
+  return `${PROSPECT_AUDIT_META_KEY}:${ownerId}`;
 }
 
-/** Simpan ringkasan audit agar status robot tidak memindai ulang semua lead. */
-async function cacheProspectSync(db, ownerId, audit) {
-  const { eligibleLeadIds: _ignored, ...summary } = audit;
+/**
+ * Kedua audit membaca payload Prospek yang sama. Payload dibaca sekali lalu
+ * dipakai bersama, jadi satu penyegaran tidak membaca app_state dua kali.
+ */
+async function auditProspectState(db, ownerId) {
+  const companies = await readProspectCompanies(db, ownerId);
+  return {
+    prospectSync: await auditTelegramProspects(db, ownerId, companies),
+    prospectHistory: await auditProspectTelegramHistory(db, ownerId, companies),
+  };
+}
+
+/** Simpan kedua ringkasan audit agar polling status tidak memindai ulang. */
+async function cacheProspectState(db, ownerId, state) {
+  if (!ownerId) return;
+  const { eligibleLeadIds: _ignored, ...summary } = state.prospectSync || {};
   await writeMeta(
     db,
-    prospectSyncMetaKey(ownerId),
-    JSON.stringify({ ...summary, cachedAt: nowIso() }),
+    prospectAuditMetaKey(ownerId),
+    JSON.stringify({
+      prospectSync: { ...summary, cachedAt: nowIso() },
+      prospectHistory: state.prospectHistory || null,
+    }),
   ).catch(() => undefined);
 }
 
-async function readCachedProspectSync(db, ownerId) {
+async function readCachedProspectState(db, ownerId) {
   if (!ownerId) return null;
   try {
-    const raw = await readMeta(db, prospectSyncMetaKey(ownerId));
+    const raw = await readMeta(db, prospectAuditMetaKey(ownerId));
     const parsed = raw ? JSON.parse(raw) : null;
     return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Kosongkan ringkasan segera setelah Prospek berubah. Penulisan Prospek jarang,
+ * jadi satu penyegaran di sini lebih murah daripada panel yang menampilkan
+ * angka lama sampai 30 menit.
+ */
+async function invalidateProspectState(db, ownerId) {
+  if (!ownerId) return;
+  await writeMeta(db, prospectAuditMetaKey(ownerId), "").catch(() => undefined);
 }
 
 /**
@@ -1977,8 +2009,9 @@ export async function reconcileTelegramProspects(db, ownerId, options = {}) {
   if (options.throttle && !(await reconcileDue(db, ownerId))) {
     return { skipped: true, eligibleLeadIds: [], requeued: 0 };
   }
-  const audit = await auditTelegramProspects(db, ownerId);
-  await cacheProspectSync(db, ownerId, audit);
+  const state = await auditProspectState(db, ownerId);
+  await cacheProspectState(db, ownerId, state);
+  const audit = state.prospectSync;
   if (audit.eligibleLeadIds.length === 0) return { ...audit, requeued: 0 };
   const now = nowIso();
   let requeued = 0;
@@ -2167,6 +2200,12 @@ export async function publishLeadToProspect(db, ownerId, lead) {
   if (payload.length > MAX_APP_STATE_CHARS) {
     return { added: false, reason: "Data Prospek terlalu besar untuk ditambah otomatis." };
   }
+  // Ringkasan audit ikut dikosongkan begitu Prospek bertambah, supaya panel
+  // tidak menampilkan angka lama sampai rekonsiliasi berikutnya.
+  const finish = async (result) => {
+    if (result.added) await invalidateProspectState(db, ownerId);
+    return result;
+  };
   if (revision === 0) {
     const result = await db
       .prepare(
@@ -2177,7 +2216,7 @@ export async function publishLeadToProspect(db, ownerId, lead) {
     if (!result.meta?.changes) {
       return { added: false, reason: "Data berubah saat robot menyimpan; tambahkan lewat Visit." };
     }
-    return { added, companyId, updated: Boolean(existing), reason: "" };
+    return finish({ added, companyId, updated: Boolean(existing), reason: "" });
   }
 
   const result = await db
@@ -2189,7 +2228,7 @@ export async function publishLeadToProspect(db, ownerId, lead) {
   if (!result.meta?.changes) {
     return { added: false, reason: "Data berubah saat robot menyimpan; tambahkan lewat Visit." };
   }
-  return { added, companyId, updated: Boolean(existing), reason: "" };
+  return finish({ added, companyId, updated: Boolean(existing), reason: "" });
 }
 
 // D1 memakai optimistic revision untuk app_state. Saat beberapa lead selesai
@@ -2978,28 +3017,20 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
   const stats = await readStats(db);
   const screeningStats = await readScreeningStats(db);
   let prospectSync = null;
+  let prospectHistory = null;
   const syncOwnerId = ownerId || settings?.owner_id || "";
   try {
-    // Status robot dipolling terus-menerus. Pakai ringkasan audit terakhir dari
-    // rekonsiliasi supaya polling tidak memindai ulang semua lead terkirim.
-    prospectSync =
-      (await readCachedProspectSync(db, syncOwnerId)) ||
-      (await auditTelegramProspects(db, syncOwnerId));
+    // Status robot dipolling terus-menerus. Pakai ringkasan audit terakhir dan
+    // segarkan hanya saat cache kosong (setelah rekonsiliasi atau penulisan
+    // Prospek), supaya polling tidak memindai lead dan app_state berulang.
+    const cached = await readCachedProspectState(db, syncOwnerId);
+    const state = cached || (await auditProspectState(db, syncOwnerId));
+    if (!cached) await cacheProspectState(db, syncOwnerId, state);
+    prospectSync = state.prospectSync || null;
+    prospectHistory = state.prospectHistory || null;
   } catch (error) {
     console.error(
       "corporate_robot_prospect_audit_error",
-      error instanceof Error ? error.message : "unknown error",
-    );
-  }
-  let prospectHistory = null;
-  try {
-    prospectHistory = await auditProspectTelegramHistory(
-      db,
-      ownerId || settings?.owner_id || "",
-    );
-  } catch (error) {
-    console.error(
-      "corporate_robot_prospect_history_error",
       error instanceof Error ? error.message : "unknown error",
     );
   }

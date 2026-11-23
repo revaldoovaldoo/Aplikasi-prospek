@@ -36,7 +36,7 @@ Yang ikut terpasang dari commit terakhir:
 | Rekonsiliasi memakai gate Publish yang sama | Lead gagal gate tidak lagi ditarik bolak-balik ke `publish_prospect` |
 | Audit tanpa `LEFT JOIN` outbox + `OR o.status = 'sent'` | Satu pemindaian kecil, bukan pemindaian penuh tabel outbox tiap audit |
 | Penanda throttle di `corporate_meta` | Tidak ada tabel baru; rekonsiliasi tetap maksimal tiap 30 menit |
-| Ringkasan audit disimpan di `corporate_meta` | Polling status robot tidak mengaudit ulang semua lead terkirim |
+| Ringkasan audit sync + riwayat disimpan di `corporate_meta` | Polling status tidak mengaudit ulang lead maupun `app_state`; cache dikosongkan begitu ada lead tertulis ke Prospek lalu diisi ulang oleh status pada run yang sama |
 
 ## 4. Bukti lead tertarget
 

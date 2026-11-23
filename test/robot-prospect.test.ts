@@ -201,8 +201,10 @@ function fakeStateDb(data: Record<string, unknown>) {
     revision: 1,
     updated: false,
   };
+  const meta: Record<string, string> = {};
   return {
     state,
+    meta,
     prepare(sql: string) {
       if (/SELECT payload, revision FROM app_state/.test(sql)) {
         return {
@@ -225,6 +227,14 @@ function fakeStateDb(data: Record<string, unknown>) {
               return { meta: { changes: 1 } };
             },
           }),
+        };
+      }
+      if (/INSERT INTO corporate_meta/.test(sql)) {
+        return {
+          bind: (key: string, value: string) => {
+            meta[key] = value;
+            return { run: async () => ({ meta: { changes: 1 } }) };
+          },
         };
       }
       const chain = {
@@ -636,11 +646,38 @@ test("Rekonsiliasi hanya memasukkan lead terkirim yang memenuhi syarat", async (
   assert.equal(result.requeued, 1);
   assert.deepEqual(db.updates, ["eligible"]);
   assert.equal(result.notEligible, 1);
-  // Ringkasan disimpan agar status robot tidak perlu mengaudit ulang.
-  const cached = JSON.parse(db.meta["robot_prospect_sync:owner-1"]);
-  assert.equal(cached.telegramSent, 2);
-  assert.equal(cached.eligible, 1);
-  assert.equal(cached.eligibleLeadIds, undefined);
+  // Kedua ringkasan disimpan agar status robot tidak perlu mengaudit ulang.
+  const cached = JSON.parse(db.meta["robot_prospect_audit:owner-1"]);
+  assert.equal(cached.prospectSync.telegramSent, 2);
+  assert.equal(cached.prospectSync.eligible, 1);
+  assert.equal(cached.prospectSync.eligibleLeadIds, undefined);
+  assert.ok(cached.prospectHistory);
+});
+
+test("Penulisan Prospek mengosongkan ringkasan audit agar panel tidak tertinggal", async () => {
+  const db = fakeAuditDb([], []);
+  db.meta["robot_prospect_audit:owner-1"] = JSON.stringify({
+    prospectSync: { telegramSent: 2, inProspect: 1 },
+    prospectHistory: null,
+  });
+  const result = await publishLeadToProspect(db, "owner-1", lead as never);
+  assert.equal(result.added, true);
+  assert.equal(db.meta["robot_prospect_audit:owner-1"], "");
+
+  // Jalur update app_state (revision > 0) juga harus mengosongkan ringkasan.
+  const stateDb = fakeStateDb({
+    companies: [],
+    quotes: [],
+    locations: ["Jakarta"],
+    profile: {},
+  });
+  stateDb.meta["robot_prospect_audit:owner-1"] = JSON.stringify({
+    prospectSync: { telegramSent: 1, inProspect: 0 },
+    prospectHistory: null,
+  });
+  const updated = await publishLeadToProspect(stateDb, "owner-1", lead as never);
+  assert.equal(updated.added, true);
+  assert.equal(stateDb.meta["robot_prospect_audit:owner-1"], "");
 });
 
 test("Rekonsiliasi tidak menarik kembali lead yang belum lolos gate Publish", async () => {
