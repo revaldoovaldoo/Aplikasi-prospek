@@ -60,7 +60,8 @@ const RESEARCH_RETRY_MINUTES = 10;
 // setiap tick, pemindaian itu menghabiskan kuota baca D1 bulanan dalam beberapa
 // hari dan membuat situs di-pause platform. Cukup sekali tiap 30 menit: antrean
 // publish tetap berjalan sendiri lewat job, rekonsiliasi hanya menarik lead yang
-// lolos gate tetapi belum pernah masuk antrean.
+// lolos gate tetapi belum pernah masuk antrean. Ringkasan hasilnya disimpan di
+// corporate_meta sehingga polling status robot tidak perlu memindai ulang.
 const RECONCILE_MIN_INTERVAL_MS = 30 * 60 * 1000;
 const ROBOT_SCHEMA_VERSION = "3";
 const DEFAULT_TELEGRAM_PHONE = "+6285156590261";
@@ -1655,6 +1656,16 @@ function isRobotProspectCompany(company) {
   );
 }
 
+// Kolom yang benar-benar dipakai gate audit. Dipakai dua query: job terkirim
+// dan padanan murah dari outbox yang stempelnya gagal tersalin.
+const AUDIT_SENT_SELECT = `
+  SELECT l.id AS lead_id, l.name, l.city, l.area, l.contact_name, l.phone,
+         l.latitude, l.longitude, l.coordinate_address, l.coordinate_source,
+         j.stage AS job_stage, j.attempts AS job_attempts,
+         j.last_error AS job_last_error
+  FROM corporate_robot_jobs j
+  JOIN corporate_leads l ON l.id = j.lead_id`;
+
 async function readProspectCompanies(db, ownerId) {
   const row = await db
     .prepare("SELECT payload FROM app_state WHERE user_id = ?")
@@ -1686,24 +1697,41 @@ export async function auditTelegramProspects(db, ownerId) {
       reasons: [{ name: "", reason: "Pemilik robot belum ditentukan." }],
     };
   }
-  const rows = await db
-    .prepare(
-      `SELECT l.id AS lead_id, l.name, l.city, l.area, l.contact_name, l.phone,
-              l.latitude, l.longitude, l.coordinate_address, l.coordinate_source,
-              j.stage AS job_stage, j.attempts AS job_attempts,
-              j.last_error AS job_last_error,
-              j.telegram_sent_at, j.published_at,
-              o.status AS outbox_status, o.sent_at AS outbox_sent_at
-       FROM corporate_leads l
-       LEFT JOIN corporate_robot_jobs j ON j.lead_id = l.id
-       LEFT JOIN corporate_telegram_outbox o
-         ON o.lead_id = l.id AND o.message_type = ?
-       WHERE j.telegram_sent_at <> '' OR o.status = 'sent'
-       ORDER BY l.name ASC`,
-    )
-    .bind(TELEGRAM_MESSAGE_TYPE)
-    .all();
-  const sent = rows.results ?? [];
+  // Query lama memakai LEFT JOIN outbox + `OR o.status = 'sent'`. Syarat OR itu
+  // memaksa satu pemindaian penuh tabel outbox di setiap audit dan tidak bisa
+  // memakai indeks; itulah penyebab utama kuota baca D1 habis. Sekarang jalur
+  // utamanya hanya memindai job yang benar-benar terkirim.
+  const sent = [
+    ...((
+      await db
+        .prepare(`${AUDIT_SENT_SELECT} WHERE j.telegram_sent_at <> '' ORDER BY l.name ASC`)
+        .all()
+    ).results ?? []),
+  ];
+  // Padanan murah: pesan tercatat terkirim di outbox tetapi stempel waktunya
+  // gagal tersalin ke job. Query ini memakai indeks status outbox dan hanya
+  // menyentuh baris yang stempelnya masih kosong.
+  const orphans = (
+    await db
+      .prepare(
+        `SELECT o.lead_id FROM corporate_telegram_outbox o
+         JOIN corporate_robot_jobs j ON j.lead_id = o.lead_id
+         WHERE o.message_type = ? AND o.status = 'sent' AND j.telegram_sent_at = ''
+         LIMIT 50`,
+      )
+      .bind(TELEGRAM_MESSAGE_TYPE)
+      .all()
+  ).results ?? [];
+  const orphanIds = orphans.map((row) => clean(row.lead_id)).filter(Boolean);
+  if (orphanIds.length > 0) {
+    const extra = await db
+      .prepare(
+        `${AUDIT_SENT_SELECT} WHERE j.lead_id IN (${orphanIds.map(() => "?").join(", ")})`,
+      )
+      .bind(...orphanIds)
+      .all();
+    sent.push(...(extra.results ?? []));
+  }
   const companies = await readProspectCompanies(db, ownerId);
   if (!companies) {
     return {
@@ -1896,48 +1924,61 @@ export async function auditProspectTelegramHistory(db, ownerId) {
   };
 }
 
-/** Requeue lead terkirim yang memenuhi syarat tetapi belum ada di Prospek. */
-export async function reconcileDue(db, ownerId, now = new Date()) {
-  let last = null;
+const PROSPECT_SYNC_META_KEY = "robot_prospect_sync";
+
+function prospectSyncMetaKey(ownerId) {
+  return `${PROSPECT_SYNC_META_KEY}:${ownerId}`;
+}
+
+/** Simpan ringkasan audit agar status robot tidak memindai ulang semua lead. */
+async function cacheProspectSync(db, ownerId, audit) {
+  const { eligibleLeadIds: _ignored, ...summary } = audit;
+  await writeMeta(
+    db,
+    prospectSyncMetaKey(ownerId),
+    JSON.stringify({ ...summary, cachedAt: nowIso() }),
+  ).catch(() => undefined);
+}
+
+async function readCachedProspectSync(db, ownerId) {
+  if (!ownerId) return null;
   try {
-    const row = await db
-      .prepare("SELECT reconcile_at FROM corporate_robot_meta WHERE owner_id = ?")
-      .bind(ownerId)
-      .first();
-    last = row ? row.reconcile_at : null;
+    const raw = await readMeta(db, prospectSyncMetaKey(ownerId));
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
-    try {
-      await db
-        .prepare(
-          "CREATE TABLE IF NOT EXISTS corporate_robot_meta (owner_id TEXT PRIMARY KEY, reconcile_at TEXT NOT NULL DEFAULT '')",
-        )
-        .run();
-    } catch {
-      // Tanpa tabel penanda rekonsiliasi tetap dijalankan seperti biasa.
-    }
+    return null;
+  }
+}
+
+/**
+ * Rekonsiliasi cukup sekali tiap 30 menit. Penanda waktunya memakai tabel
+ * corporate_meta yang sudah ada, bukan tabel baru.
+ */
+export async function reconcileDue(db, ownerId, now = new Date()) {
+  const key = `robot_reconcile_at:${ownerId}`;
+  let last = "";
+  try {
+    last = await readMeta(db, key);
+  } catch {
+    // Tanpa tabel meta, rekonsiliasi tetap dijalankan seperti biasa.
+    return true;
   }
   const previous = Date.parse(clean(last));
   if (Number.isFinite(previous) && now.getTime() - previous < RECONCILE_MIN_INTERVAL_MS) {
     return false;
   }
-  try {
-    await db
-      .prepare(
-        "INSERT INTO corporate_robot_meta (owner_id, reconcile_at) VALUES (?, ?) ON CONFLICT(owner_id) DO UPDATE SET reconcile_at = excluded.reconcile_at",
-      )
-      .bind(ownerId, now.toISOString())
-      .run();
-  } catch {
-    // Gagal menandai waktu tidak boleh menahan rekonsiliasi.
-  }
+  await writeMeta(db, key, now.toISOString()).catch(() => undefined);
   return true;
 }
 
+/** Requeue lead terkirim yang memenuhi syarat tetapi belum ada di Prospek. */
 export async function reconcileTelegramProspects(db, ownerId, options = {}) {
   if (options.throttle && !(await reconcileDue(db, ownerId))) {
     return { skipped: true, eligibleLeadIds: [], requeued: 0 };
   }
   const audit = await auditTelegramProspects(db, ownerId);
+  await cacheProspectSync(db, ownerId, audit);
   if (audit.eligibleLeadIds.length === 0) return { ...audit, requeued: 0 };
   const now = nowIso();
   let requeued = 0;
@@ -2937,8 +2978,13 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
   const stats = await readStats(db);
   const screeningStats = await readScreeningStats(db);
   let prospectSync = null;
+  const syncOwnerId = ownerId || settings?.owner_id || "";
   try {
-    prospectSync = await auditTelegramProspects(db, ownerId || settings?.owner_id || "");
+    // Status robot dipolling terus-menerus. Pakai ringkasan audit terakhir dari
+    // rekonsiliasi supaya polling tidak memindai ulang semua lead terkirim.
+    prospectSync =
+      (await readCachedProspectSync(db, syncOwnerId)) ||
+      (await auditTelegramProspects(db, syncOwnerId));
   } catch (error) {
     console.error(
       "corporate_robot_prospect_audit_error",

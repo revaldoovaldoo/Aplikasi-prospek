@@ -491,8 +491,10 @@ test("Penulis Prospek menolak lead tanpa nama atau nomor PIC", async () => {
 
 function fakeAuditDb(companies: Record<string, unknown>[], rows: Record<string, unknown>[]) {
   const updates: string[] = [];
+  const meta: Record<string, string> = {};
   return {
     updates,
+    meta,
     prepare(sql: string) {
       if (/SELECT payload FROM app_state/.test(sql)) {
         return {
@@ -501,8 +503,17 @@ function fakeAuditDb(companies: Record<string, unknown>[], rows: Record<string, 
           }),
         };
       }
-      if (/FROM corporate_leads l/.test(sql)) {
-        return { bind: () => ({ all: async () => ({ results: rows }) }) };
+      if (/JOIN corporate_leads l/.test(sql)) {
+        const result = { all: async () => ({ results: rows }) };
+        return { all: result.all, bind: () => result };
+      }
+      if (/INSERT INTO corporate_meta/.test(sql)) {
+        return {
+          bind: (key: string, value: string) => {
+            meta[key] = value;
+            return { run: async () => ({ meta: { changes: 1 } }) };
+          },
+        };
       }
       if (/UPDATE corporate_robot_jobs/.test(sql)) {
         return {
@@ -625,6 +636,11 @@ test("Rekonsiliasi hanya memasukkan lead terkirim yang memenuhi syarat", async (
   assert.equal(result.requeued, 1);
   assert.deepEqual(db.updates, ["eligible"]);
   assert.equal(result.notEligible, 1);
+  // Ringkasan disimpan agar status robot tidak perlu mengaudit ulang.
+  const cached = JSON.parse(db.meta["robot_prospect_sync:owner-1"]);
+  assert.equal(cached.telegramSent, 2);
+  assert.equal(cached.eligible, 1);
+  assert.equal(cached.eligibleLeadIds, undefined);
 });
 
 test("Rekonsiliasi tidak menarik kembali lead yang belum lolos gate Publish", async () => {
@@ -641,20 +657,20 @@ test("Rekonsiliasi tidak menarik kembali lead yang belum lolos gate Publish", as
 });
 
 test("Rekonsiliasi dibatasi 30 menit agar kuota baca D1 tidak habis", async () => {
-  const store: { at: string | null } = { at: null };
+  const store: { at: string } = { at: "" };
   const db = {
     prepare(sql: string) {
-      if (/SELECT reconcile_at/.test(sql)) {
+      if (/SELECT value FROM corporate_meta/.test(sql)) {
         return {
           bind: () => ({
-            first: async () => (store.at ? { reconcile_at: store.at } : null),
+            first: async () => (store.at ? { value: store.at } : null),
           }),
         };
       }
-      if (/INSERT INTO corporate_robot_meta/.test(sql)) {
+      if (/INSERT INTO corporate_meta/.test(sql)) {
         return {
-          bind: (_owner: string, at: string) => {
-            store.at = at;
+          bind: (_key: string, value: string) => {
+            store.at = value;
             return { run: async () => ({ meta: { changes: 1 } }) };
           },
         };
@@ -665,6 +681,27 @@ test("Rekonsiliasi dibatasi 30 menit agar kuota baca D1 tidak habis", async () =
   assert.equal(await reconcileDue(db, "owner-1", new Date("2026-11-23T00:00:00Z")), true);
   assert.equal(await reconcileDue(db, "owner-1", new Date("2026-11-23T00:10:00Z")), false);
   assert.equal(await reconcileDue(db, "owner-1", new Date("2026-11-23T00:31:00Z")), true);
+});
+
+test("Audit Telegram tidak lagi memindai seluruh outbox", async () => {
+  const queries: string[] = [];
+  const db = {
+    prepare(sql: string) {
+      queries.push(sql);
+      const chain = {
+        bind: () => chain,
+        all: async () => ({ results: [] }),
+        first: async () => null,
+      };
+      return chain;
+    },
+  };
+  await auditTelegramProspects(db, "owner-1");
+  const outboxQueries = queries.filter((sql) => /corporate_telegram_outbox/.test(sql));
+  assert.equal(outboxQueries.length, 1);
+  assert.match(outboxQueries[0], /status = 'sent'/);
+  assert.match(outboxQueries[0], /LIMIT 50/);
+  assert.ok(queries.every((sql) => !/OR o\.status/.test(sql)));
 });
 
 test("Kurir Telegram menolak lead yang belum dinyatakan valid oleh Klarifikasi", () => {
