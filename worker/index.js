@@ -884,7 +884,9 @@ async function handleCorporateRobotCronHealth(request, env) {
       return json({ ok: true, probe: await probeExa(env) });
     }
     if (probeKind === "1") {
-      const probe = await probeScreening(env);
+      const probe = await probeScreening(env, {
+        refresh: url.searchParams.get("refresh") === "1",
+      });
       return json({ ok: true, probe });
     }
     return json(await getCronHealth(env.DB));

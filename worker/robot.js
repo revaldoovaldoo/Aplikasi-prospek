@@ -2943,8 +2943,52 @@ async function readRobotDiagnostics(db) {
     )
     .first()
     .catch(() => null);
+  // Periksa gate Publish pada lead yang sedang diklarifikasi. Hasilnya hanya
+  // jumlah per syarat, tanpa nama, nomor, atau e-mail.
+  const gateRows = await db
+    .prepare(
+      `SELECT l.contact_name, l.contact_role, l.phone, l.email, l.website,
+              l.latitude, l.longitude, l.coordinate_source, l.validation_status,
+              l.validation_evidence, l.screening_status, l.screening_reviewed_at
+       FROM corporate_robot_jobs j
+       JOIN corporate_leads l ON l.id = j.lead_id
+       WHERE j.stage = 'clarification'
+       ORDER BY j.updated_at DESC
+       LIMIT 30`,
+    )
+    .all()
+    .catch(() => ({ results: [] }));
+  const blockers = {
+    name: 0,
+    role: 0,
+    phone: 0,
+    email: 0,
+    phoneEvidence: 0,
+    coordinate: 0,
+    validationStatus: 0,
+    screening: 0,
+  };
+  for (const row of gateRows.results ?? []) {
+    const lead = rowToLead(row);
+    if (!sanitizePicName(lead.contactName)) blockers.name += 1;
+    if (!isPicRole(lead.contactRole)) blockers.role += 1;
+    if (!validPicPhone(lead.phone)) blockers.phone += 1;
+    if (!picEmailReady(lead)) blockers.email += 1;
+    if (
+      !hasBoundPicPhoneEvidence(lead) ||
+      !picEvidenceMatchesLead(lead)
+    ) {
+      blockers.phoneEvidence += 1;
+    }
+    if (!coordinateReadyForPublish(lead)) blockers.coordinate += 1;
+    if (clean(lead.validationStatus) !== "verified") {
+      blockers.validationStatus += 1;
+    }
+    if (screeningReviewRequired(lead)) blockers.screening += 1;
+  }
   const diagnostics = {
     appState,
+    blockers,
     readyLeads: {
       verified: Number(ready?.verified || 0),
       partial: Number(ready?.partial || 0),
@@ -3012,11 +3056,11 @@ export async function probeExa(env = {}) {
 }
 
 /** Uji screening dari dalam Worker. Dipakai untuk memeriksa sumber daftar. */
-export async function probeScreening(env = {}) {
+export async function probeScreening(env = {}, options = {}) {
   const started = Date.now();
   const result = await screenLeadSanctions(
     { name: "Banco Nacional de Cuba", contactName: "" },
-    env,
+    options.refresh ? { ...env, SCREENING_REFRESH: "1" } : env,
   );
   return {
     status: result.status,
@@ -3873,7 +3917,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
 
     // Backfill screening berjalan setelah antrean utama selesai, sehingga
     // lead lama tidak memperlambat atau memblokir pekerjaan robot baru.
-    screeningBackfill = await backfillCorporateScreening(db, env, 10).catch(
+    screeningBackfill = await backfillCorporateScreening(db, env, 4).catch(
       (error) => {
         console.error(
           "corporate_robot_screening_backfill_error",

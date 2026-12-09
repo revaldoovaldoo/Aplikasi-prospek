@@ -279,6 +279,31 @@ export function findSanctionsMatches(index, name, options = {}) {
   return matches;
 }
 
+const R2_OFAC_KEY = "screening/ofac-names.txt";
+const R2_UN_KEY = "screening/un-consolidated.xml";
+
+/** Salinan daftar di R2 supaya tick robot tidak memakai subrequest. */
+async function readStoredList(env, key) {
+  if (!env?.FILES?.get) return "";
+  try {
+    const object = await env.FILES.get(key);
+    if (!object) return "";
+    const text = await object.text();
+    return text && text.length > 1000 ? text : "";
+  } catch {
+    return "";
+  }
+}
+
+async function storeList(env, key, text) {
+  if (!env?.FILES?.put || !text) return;
+  try {
+    await env.FILES.put(key, text);
+  } catch {
+    /* penyimpanan salinan opsional; unduhan langsung tetap dipakai */
+  }
+}
+
 async function fetchText(url) {
   const response = await fetch(url, {
     headers: {
@@ -293,41 +318,69 @@ async function fetchText(url) {
   return text;
 }
 
-async function loadSanctionsIndex() {
-  const [ofac, unXml, unNames] = await Promise.allSettled([
-    fetchText(OFAC_NAMES_URL),
-    fetchText(UN_LIST_URL),
-    fetchText(UN_NAMES_URL),
-  ]);
+async function loadSanctionsIndex(env = {}) {
+  const refresh = clean(env.SCREENING_REFRESH) === "1";
+  let ofacText = refresh ? "" : await readStoredList(env, R2_OFAC_KEY);
+  let unText = refresh ? "" : await readStoredList(env, R2_UN_KEY);
 
   const entries = [];
   const lists = [];
   const failures = [];
 
-  if (ofac.status === "fulfilled") {
+  if (!ofacText || !unText) {
+    const [ofacFetch, unFetch] = await Promise.allSettled([
+      ofacText ? Promise.resolve("") : fetchText(OFAC_NAMES_URL),
+      unText ? Promise.resolve("") : fetchText(UN_LIST_URL),
+    ]);
+    if (!ofacText && ofacFetch.status === "fulfilled" && ofacFetch.value) {
+      ofacText = ofacFetch.value;
+      await storeList(env, R2_OFAC_KEY, ofacText);
+    }
+    if (!unText && unFetch.status === "fulfilled" && unFetch.value) {
+      unText = unFetch.value;
+      await storeList(env, R2_UN_KEY, unText);
+    }
+    if (!ofacText && ofacFetch.status === "rejected") {
+      failures.push(`OFAC SDN (${ofacFetch.reason?.message || "gagal"})`);
+    }
+    if (!unText && unFetch.status === "rejected") {
+      failures.push(`UN Consolidated (${unFetch.reason?.message || "gagal"})`);
+    }
+  }
+
+  if (ofacText) {
     entries.push(
-      ...parseNameList(ofac.value, {
+      ...parseNameList(ofacText, {
         list: "OFAC SDN",
         url: OFAC_DATASET_PAGE,
       }),
     );
     lists.push("OFAC SDN");
-  } else {
-    failures.push(`OFAC SDN (${ofac.reason?.message || "gagal"})`);
   }
-  if (unXml.status === "fulfilled") {
-    entries.push(...parseUnConsolidatedXml(unXml.value));
-    lists.push("UN Consolidated");
-  } else if (unNames.status === "fulfilled") {
-    entries.push(
-      ...parseNameList(unNames.value, {
-        list: "UN Consolidated",
-        url: UN_LIST_PAGE,
-      }),
-    );
+  if (unText) {
+    if (/<CONSOLIDATED_LIST/i.test(unText)) {
+      entries.push(...parseUnConsolidatedXml(unText));
+    } else {
+      entries.push(
+        ...parseNameList(unText, {
+          list: "UN Consolidated",
+          url: UN_LIST_PAGE,
+        }),
+      );
+    }
     lists.push("UN Consolidated");
   } else {
-    failures.push(`UN Consolidated (${unXml.reason?.message || "gagal"})`);
+    // Cadangan: daftar nama PBB dari CDN yang sama, lebih kecil dan cepat.
+    const backup = await fetchText(UN_NAMES_URL).catch(() => "");
+    if (backup) {
+      entries.push(
+        ...parseNameList(backup, {
+          list: "UN Consolidated",
+          url: UN_LIST_PAGE,
+        }),
+      );
+      lists.push("UN Consolidated");
+    }
   }
 
   if (lists.length === 0) {
@@ -340,11 +393,11 @@ async function loadSanctionsIndex() {
 
 let indexCache = { at: 0, promise: null };
 
-async function getSanctionsIndex() {
+async function getSanctionsIndex(env = {}) {
   if (indexCache.promise && Date.now() - indexCache.at < INDEX_TTL_MS) {
     return indexCache.promise;
   }
-  indexCache = { at: Date.now(), promise: loadSanctionsIndex() };
+  indexCache = { at: Date.now(), promise: loadSanctionsIndex(env) };
   try {
     return await indexCache.promise;
   } catch (error) {
@@ -402,7 +455,7 @@ export async function screenLeadSanctions(lead = {}, env = {}) {
 
   let index;
   try {
-    index = await getSanctionsIndex();
+    index = await getSanctionsIndex(env);
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "kesalahan tidak diketahui";
