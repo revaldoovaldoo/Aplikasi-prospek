@@ -322,6 +322,10 @@ async function loadSanctionsIndex(env = {}) {
   const refresh = clean(env.SCREENING_REFRESH) === "1";
   let ofacText = refresh ? "" : await readStoredList(env, R2_OFAC_KEY);
   let unText = refresh ? "" : await readStoredList(env, R2_UN_KEY);
+  const source = {
+    ofac: ofacText ? "r2" : "none",
+    un: unText ? "r2" : "none",
+  };
 
   const entries = [];
   const lists = [];
@@ -334,10 +338,12 @@ async function loadSanctionsIndex(env = {}) {
     ]);
     if (!ofacText && ofacFetch.status === "fulfilled" && ofacFetch.value) {
       ofacText = ofacFetch.value;
+      source.ofac = "fetch";
       await storeList(env, R2_OFAC_KEY, ofacText);
     }
     if (!unText && unFetch.status === "fulfilled" && unFetch.value) {
       unText = unFetch.value;
+      source.un = "fetch";
       await storeList(env, R2_UN_KEY, unText);
     }
     if (!ofacText && ofacFetch.status === "rejected") {
@@ -388,7 +394,13 @@ async function loadSanctionsIndex(env = {}) {
   }
   const index = buildSanctionsIndex(entries);
   if (index.names === 0) throw new Error("daftar sanksi tidak berisi nama");
-  return { ...index, lists, failures, builtAt: new Date().toISOString() };
+  return {
+    ...index,
+    lists,
+    failures,
+    source,
+    builtAt: new Date().toISOString(),
+  };
 }
 
 let indexCache = { at: 0, promise: null };
@@ -513,5 +525,6 @@ export async function screenLeadSanctions(lead = {}, env = {}) {
     error: "",
     lists: index.lists,
     names: index.names,
+    sources: index.source,
   };
 }

@@ -3067,6 +3067,7 @@ export async function probeScreening(env = {}, options = {}) {
     evidence: result.evidence,
     lists: result.lists || [],
     names: result.names || 0,
+    sources: result.sources || null,
     ms: Date.now() - started,
   };
 }
@@ -3779,7 +3780,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
     const pausedHeal = await healPausedJobs(db).catch(() => ({ requeued: 0 }));
     // Perbaiki titik pusat wilayah yang tersisa secara bertahap. Ini tidak
     // memakai panel AI dan tidak mengubah status validasi lead.
-    coordinateRepair = await repairCorporateCoordinates(db, 10).catch((error) => {
+    coordinateRepair = await repairCorporateCoordinates(db, 1).catch((error) => {
       console.error(
         "corporate_robot_coordinate_repair_error",
         error instanceof Error ? error.message : "unknown error",
@@ -3917,7 +3918,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
 
     // Backfill screening berjalan setelah antrean utama selesai, sehingga
     // lead lama tidak memperlambat atau memblokir pekerjaan robot baru.
-    screeningBackfill = await backfillCorporateScreening(db, env, 4).catch(
+    screeningBackfill = await backfillCorporateScreening(db, env, 2).catch(
       (error) => {
         console.error(
           "corporate_robot_screening_backfill_error",

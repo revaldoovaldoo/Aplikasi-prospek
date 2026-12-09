@@ -57,9 +57,10 @@ jobs:
         if: steps.site.outputs.up == 'true'
         env:
           ROBOT_URL: https://site-112732548e6d4039b0803f571aea6817.freebuff.page/api/corporate/robot/cron-oidc
-          # Setiap tick memproses maksimal 2 lead agar subrequest Cloudflare
-          # tidak jebol; antrean besar tetap habis karena tick sangat rapat.
-          ROBOT_LIMIT: "2"
+          # Setiap tick memproses satu lead. Dua lead per request membuat
+          # subrequest Cloudflare habis, sehingga riset dan screening gagal;
+          # satu lead per tick membuat setiap pemeriksaan benar-benar selesai.
+          ROBOT_LIMIT: "1"
           # Jeda antar tick menjaga kuota tulis D1 dan CPU harian tetap aman.
           TICK_PAUSE_SECONDS: "120"
           RUN_SECONDS: "20400"
