@@ -912,6 +912,15 @@ export function picEmailReady(lead = {}) {
   return !GENERIC_PIC_EMAIL_RE.test(email);
 }
 
+/**
+ * E-mail perusahaan: alamat valid apa pun, termasuk info@/admin@. Dipakai
+ * hanya bila e-mail pribadi PIC tidak dapat dibuktikan dari sumber publik.
+ * Pesan Telegram dan Prospek memberi label "e-mail perusahaan" agar jelas.
+ */
+export function companyEmailReady(lead = {}) {
+  return /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(clean(lead.email).toLowerCase());
+}
+
 function personNameKey(value) {
   return clean(value)
     .toLowerCase()

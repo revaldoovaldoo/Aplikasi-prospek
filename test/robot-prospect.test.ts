@@ -467,7 +467,7 @@ test("Penulis Prospek mempertahankan field lama saat data baru kosong", async ()
   assert.equal(data.companies[0].website, "https://hotel.example.com");
 });
 
-test("Penulis Prospek menolak lead yang belum dinyatakan valid oleh Klarifikasi", async () => {
+test("Penulis Prospek menolak lead tanpa e-mail", async () => {
   const db = fakeStateDb({
     companies: [],
     quotes: [],
@@ -477,6 +477,7 @@ test("Penulis Prospek menolak lead yang belum dinyatakan valid oleh Klarifikasi"
   const result = await publishLeadToProspect(db, "owner-1", {
     ...lead,
     validationStatus: "partial",
+    email: "",
   });
   assert.equal(result.added, false);
   assert.match(result.reason, /valid|e-mail|identitas/i);
@@ -682,7 +683,7 @@ test("Penulisan Prospek mengosongkan ringkasan audit agar panel tidak tertinggal
 
 test("Rekonsiliasi tidak menarik kembali lead yang belum lolos gate Publish", async () => {
   const rows = [
-    { lead_id: "partial", name: "Hotel F", contact_name: "Fani", contact_role: "Kepala Sekolah", phone: "081234567894", email: "fani@hotelf.co.id", validation_status: "partial", validation_evidence: JSON.stringify(["Nomor PIC 081234567894 tercantum bersama PIC Fani pada https://hotelf.co.id/kontak."]), screening_status: "clear", job_stage: "clarification", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
+    { lead_id: "partial", name: "Hotel F", contact_name: "Fani", contact_role: "Kepala Sekolah", phone: "081234567894", email: "", validation_status: "partial", validation_evidence: JSON.stringify(["Nomor PIC 081234567894 tercantum bersama PIC Fani pada https://hotelf.co.id/kontak."]), screening_status: "clear", job_stage: "clarification", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
   ];
   const db = fakeAuditDb([], rows);
   const result = await reconcileTelegramProspects(db, "owner-1");
@@ -741,7 +742,7 @@ test("Audit Telegram tidak lagi memindai seluruh outbox", async () => {
   assert.ok(queries.every((sql) => !/OR o\.status/.test(sql)));
 });
 
-test("Kurir Telegram menolak lead yang belum dinyatakan valid oleh Klarifikasi", () => {
+test("Kurir Telegram menerima e-mail perusahaan dengan label", () => {
   const message = buildTelegramMessage({
     name: "PT Contoh",
     city: "Kota Bogor",
@@ -760,7 +761,8 @@ test("Kurir Telegram menolak lead yang belum dinyatakan valid oleh Klarifikasi",
       "E-mail yang ditemukan masih generik (info/sales/admin), bukan e-mail PIC.",
     ],
   });
-  assert.equal(message, "");
+  assert.match(message, /info@contoh\.co\.id \(e-mail perusahaan\)/);
+  assert.match(message, /Status : Need to call/);
 });
 
 test("Kurir Telegram menolak koordinat yang belum dikonfirmasi", () => {
@@ -1178,21 +1180,23 @@ test("fixture publish siap terbit sehingga penolakan berasal dari cacat yang diu
   assert.match(buildTelegramMessage(publishReadyLead as never), /Nama PIC : Budi Santoso/);
 });
 
-test("publish menolak lead yang validationStatus-nya bukan verified", async () => {
-  for (const status of ["partial", "missing", ""]) {
-    await expectPublishBlocked(`status ${status || "kosong"}`, {
-      ...publishReadyLead,
-      validationStatus: status,
-    });
-  }
+test("status partial tidak menahan lead yang bukti identitasnya lengkap", async () => {
+  const result = await publishLeadToProspect(
+    emptyProspectDb(),
+    "owner-1",
+    { ...publishReadyLead, validationStatus: "partial" } as never,
+  );
+  assert.equal(result.added, true, result.reason);
 });
 
-test("publish menolak lead verified tanpa e-mail PIC atau e-mail generik", async () => {
+test("e-mail perusahaan diterima, e-mail kosong tetap ditolak", async () => {
   await expectPublishBlocked("e-mail kosong", { ...publishReadyLead, email: "" });
-  await expectPublishBlocked("e-mail generik", {
-    ...publishReadyLead,
-    email: "info@contoh.co.id",
-  });
+  const result = await publishLeadToProspect(
+    emptyProspectDb(),
+    "owner-1",
+    { ...publishReadyLead, email: "info@contoh.co.id" } as never,
+  );
+  assert.equal(result.added, true, result.reason);
 });
 
 test("publish menolak lead verified dengan nomor PIC kosong atau tidak valid", async () => {

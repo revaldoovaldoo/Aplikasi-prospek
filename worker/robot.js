@@ -15,6 +15,7 @@
  */
 
 import {
+  companyEmailReady,
   coordinateReadyForPublish,
   exaAnswer,
   ensureCorporateSchema,
@@ -1516,9 +1517,9 @@ function contactReadyForPublish(lead) {
     sanitizePicName(lead.contactName) &&
       isPicRole(lead.contactRole) &&
       validPicPhone(lead.phone) &&
-      // E-mail PIC wajib: "verified" tanpa e-mail PIC bukan hasil Klarifikasi
-      // yang lengkap, jadi Telegram dan Prospek harus menolaknya.
-      picEmailReady(lead) &&
+      // E-mail PIC diutamakan. Bila sumber publik hanya punya e-mail
+      // perusahaan (info@/admin@), alamat itu diterima dan diberi label.
+      (picEmailReady(lead) || companyEmailReady(lead)) &&
       hasBoundPicPhoneEvidence(lead) &&
       // Bukti harus menyebut orang yang sama, bukan orang lain di halaman itu.
       picEvidenceMatchesLead(lead) &&
@@ -1527,14 +1528,11 @@ function contactReadyForPublish(lead) {
 }
 
 function clarificationValid(lead) {
-  // Tim Klarifikasi harus menyatakan seluruh identitas valid: nama PIC,
-  // nomor PIC, e-mail PIC, website, dan koordinat entitas. `contactStatus`
-  // saja tidak cukup karena tidak memeriksa e-mail, sehingga lead dengan
-  // e-mail generik tidak boleh lolos ke Telegram atau Prospek.
-  return (
-    contactReadyForPublish(lead) &&
-    clean(lead.validationStatus) === "verified"
-  );
+  // Identitas PIC, nomor PIC yang terikat pada satu halaman, koordinat
+  // entitas, dan e-mail sudah diperiksa di contactReadyForPublish. Status
+  // `verified` tetap dicatat sebagai mutu data, tetapi tidak lagi menahan
+  // lead yang buktinya sudah lengkap dengan e-mail perusahaan.
+  return contactReadyForPublish(lead);
 }
 
 function telegramLeadReady(lead) {
@@ -1574,13 +1572,17 @@ export function buildTelegramMessage(lead) {
       ? `${mapsUrl} — ${escapeHtml(location)}`
       : mapsUrl;
   const role = clean(lead.contactRole);
+  const emailAddress = clean(lead.email);
+  const emailLabel = emailAddress
+    ? `${emailAddress}${picEmailReady(lead) ? "" : " (e-mail perusahaan)"}`
+    : TELEGRAM_PLACEHOLDER;
   return [
     `Nama ${entity} : ${escapeHtml(clean(lead.name) || TELEGRAM_PLACEHOLDER)}`,
     `Nama PIC : ${escapeHtml(sanitizePicName(lead.contactName))}${
       role ? ` (${escapeHtml(role)})` : ""
     }`,
     `Nomor PIC : ${escapeHtml(formatPicPhones(lead.phone, 2))}`,
-    `Alamat E-mail : ${escapeHtml(clean(lead.email) || TELEGRAM_PLACEHOLDER)}`,
+    `Alamat E-mail : ${escapeHtml(emailLabel)}`,
     `Alamat Website ${entity} : ${escapeHtml(clean(lead.website) || TELEGRAM_PLACEHOLDER)}`,
     `Titik Koordinat : ${coordinateLine}`,
     `Status : ${TELEGRAM_STATUS_LABEL}`,

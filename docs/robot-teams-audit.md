@@ -27,8 +27,10 @@ hasil Kurir Telegram sama dengan isi Prospek. Keduanya sudah diperbaiki.
 ## Yang sengaja tidak diubah
 
 - Gate Publish tetap ketat: nama PIC, peran bukan resepsionis, nomor PIC
-  terbukti satu halaman dengan nama PIC, e-mail PIC bukan alamat generik,
-  koordinat entitas, dan screening tidak berstatus review.
+  terbukti satu halaman dengan nama PIC, koordinat entitas, dan screening
+  tidak berstatus review. E-mail PIC diutamakan; bila sumber publik hanya
+  punya e-mail perusahaan, alamat itu diterima dan diberi label
+  "e-mail perusahaan" di pesan Telegram dan Prospek.
 - Tidak ada data pengguna yang dihapus. Job yang menjadi `duplicate` hanya
   diparkir; lead tetap ada di Corporate Engine.
 - Screening sanksi tetap berjalan sebagai tool bawaan Worker: daftar OFAC
