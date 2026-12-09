@@ -20,6 +20,7 @@ import {
   exaAnswer,
   ensureCorporateSchema,
   hasBoundPicPhoneEvidence,
+  picProofPage,
   picEmailReady,
   picEvidenceMatchesLead,
   exaSearch,
@@ -40,7 +41,7 @@ import {
   screeningConfigured,
   screenLeadSanctions,
 } from "./screening.js";
-import { formatPicPhones, validPicPhone } from "./phone.js";
+import { formatPicPhones, isMobilePhone, validPicPhone } from "./phone.js";
 import {
   sendWhatsAppTemplate,
   whatsappOutreachConfigured,
@@ -659,7 +660,8 @@ async function healPausedJobs(db) {
            last_error = '', next_run_at = ?, updated_at = ?
        WHERE lead_id IN (
          SELECT lead_id FROM corporate_robot_jobs
-         WHERE stage = 'paused' AND status = 'waiting' AND attempts >= 3
+         WHERE stage = 'paused' AND attempts >= 3
+           AND (status = 'waiting' OR status = 'screening_review')
          ORDER BY next_run_at ASC
          LIMIT 12
        )`,
@@ -1511,18 +1513,23 @@ async function flushTelegramOutbox(db, env, settings, limit = 2, onlyId = "") {
 }
 
 function contactReadyForPublish(lead) {
-  // Telegram hanya boleh membawa titik entitas yang sudah jelas sumbernya.
-  // Pusat wilayah dan hasil geocoding jalan tidak cukup untuk publikasi.
+  // Empat syarat pemilik: nama PIC, nomor PIC, halaman bukti, dan koordinat
+  // entitas. Bila ringkasan bukti teks ada, nama dan nomor harus cocok dengan
+  // ringkasan itu; bila tidak ada, halaman bukti PIC (contact_url) yang dicatat
+  // robot sudah cukup.
+  const phoneProven = hasBoundPicPhoneEvidence(lead)
+    ? picEvidenceMatchesLead(lead)
+    : Boolean(picProofPage(lead));
   return Boolean(
     sanitizePicName(lead.contactName) &&
       isPicRole(lead.contactRole) &&
+      // Nomor PIC harus seluler, bukan nomor kantor/CS.
       validPicPhone(lead.phone) &&
+      isMobilePhone(lead.phone) &&
       // E-mail PIC diutamakan. Bila sumber publik hanya punya e-mail
       // perusahaan (info@/admin@), alamat itu diterima dan diberi label.
       (picEmailReady(lead) || companyEmailReady(lead)) &&
-      hasBoundPicPhoneEvidence(lead) &&
-      // Bukti harus menyebut orang yang sama, bukan orang lain di halaman itu.
-      picEvidenceMatchesLead(lead) &&
+      phoneProven &&
       coordinateReadyForPublish(lead),
   );
 }
@@ -1536,10 +1543,11 @@ function clarificationValid(lead) {
 }
 
 function telegramLeadReady(lead) {
-  // Publish tidak boleh jalan selama hasil screening sanksi berisiko tinggi
-  // belum dikonfirmasi manusia di Robot AI, atau selama Klarifikasi belum
-  // menyatakan identitas PIC/e-mail valid.
-  return clarificationValid(lead) && !screeningReviewRequired(lead);
+  // Pemilik meminta alur tanpa persetujuan: lead yang sudah menampilkan nama
+  // PIC, nomor, halaman bukti, dan koordinat langsung diterbitkan. Hasil
+  // screening tetap disimpan dan ditampilkan, tetapi tidak lagi menahan
+  // pengiriman.
+  return clarificationValid(lead);
 }
 
 function prospectLeadReady(lead) {
@@ -1572,6 +1580,18 @@ export function buildTelegramMessage(lead) {
       ? `${mapsUrl} — ${escapeHtml(location)}`
       : mapsUrl;
   const role = clean(lead.contactRole);
+  // Nomor PIC adalah seluler yang bisa dihubungi langsung. Nomor entitas
+  // (kantor/sekolah/hotel) ikut ditampilkan pada baris yang sama.
+  const picNumber = formatPicPhones(lead.phone, 2);
+  const entityNumber = clean(lead.entityPhone);
+  const phoneLabel = [
+    picNumber || TELEGRAM_PLACEHOLDER,
+    entityNumber && !picNumber.includes(entityNumber)
+      ? `kantor ${entityNumber}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" / ");
   const emailAddress = clean(lead.email);
   const emailLabel = emailAddress
     ? `${emailAddress}${picEmailReady(lead) ? "" : " (e-mail perusahaan)"}`
@@ -1581,7 +1601,7 @@ export function buildTelegramMessage(lead) {
     `Nama PIC : ${escapeHtml(sanitizePicName(lead.contactName))}${
       role ? ` (${escapeHtml(role)})` : ""
     }`,
-    `Nomor PIC : ${escapeHtml(formatPicPhones(lead.phone, 2))}`,
+    `Nomor PIC : ${escapeHtml(phoneLabel)}`,
     `Alamat E-mail : ${escapeHtml(emailLabel)}`,
     `Alamat Website ${entity} : ${escapeHtml(clean(lead.website) || TELEGRAM_PLACEHOLDER)}`,
     `Titik Koordinat : ${coordinateLine}`,
@@ -1755,6 +1775,7 @@ function isRobotProspectCompany(company) {
 // terkirim selalu dianggap gagal gate dan tidak pernah kembali ke Prospek.
 const AUDIT_SENT_SELECT = `
   SELECT l.id AS lead_id, l.name, l.city, l.area, l.category, l.email, l.phone,
+         l.entity_phone,
          l.website, l.contact_name, l.contact_role, l.contact_url, l.contact_source,
          l.latitude, l.longitude, l.coordinate_address, l.coordinate_source,
          l.validation_status, l.validation_evidence, l.validated_at, l.ai_confidence,
@@ -2221,9 +2242,6 @@ export async function publishLeadToProspect(db, ownerId, lead, options = {}) {
     if (!sanitizePicName(lead.contactName) || !validPicPhone(lead.phone)) {
       return { added: false, reason: "Nama PIC atau nomor PIC tidak tersedia." };
     }
-    if (screeningReviewRequired(lead)) {
-      return { added: false, reason: screeningHoldReason(lead) };
-    }
   } else if (!prospectLeadReady(lead)) {
     return {
       added: false,
@@ -2311,7 +2329,10 @@ export async function publishLeadToProspect(db, ownerId, lead, options = {}) {
     name: clean(lead.name),
     location,
     email: clean(lead.email) || clean(prior.email),
-    picPhone: formatPicPhones(lead.phone, 2),
+    picPhone: [formatPicPhones(lead.phone, 2), clean(lead.entityPhone)]
+      .filter(Boolean)
+      .filter((value, index, list) => list.indexOf(value) === index)
+      .join(" / "),
     website: clean(lead.website) || clean(prior.website),
     contactName: sanitizePicName(lead.contactName),
     contactRole: clean(lead.contactRole) || clean(prior.contactRole),
@@ -2573,29 +2594,8 @@ async function advanceJob(db, row, env, settings, ownerId) {
         : [];
       attempts += 1;
 
-      // Lead dengan hasil screening sanksi berisiko tinggi ditahan di review
-      // manusia. Robot tetap memproses lead lain; lead ini baru dilanjutkan
-      // setelah tombol konfirmasi ditekan di Robot AI.
-      if (screeningReviewRequired(lead)) {
-        stage = "paused";
-        await updateJob(db, lead.id, {
-          stage,
-          status: "screening_review",
-          contact_status: contactStatus,
-          contact_confidence: contactConfidence,
-          contact_evidence: JSON.stringify(contactEvidence),
-          attempts,
-          last_error: screeningHoldReason(lead),
-          next_run_at: addDays(1),
-        });
-        return {
-          found: false,
-          published: 0,
-          prospectAdded: 0,
-          notified,
-          job: await readJob(db, lead.id),
-        };
-      }
+      // Hasil screening tetap dicatat di lead dan di record Prospek, tetapi
+      // tidak lagi menahan pengiriman. Pemilik memilih alur tanpa persetujuan.
 
       // Klarifikasi selesai bila nama PIC, nomor PIC, dan koordinat entitas
       // benar-benar tervalidasi—bukan hanya karena field-nya terisi. Stage
@@ -2668,25 +2668,6 @@ async function advanceJob(db, row, env, settings, ownerId) {
           job: await readJob(db, lead.id),
         };
       }
-      if (screeningReviewRequired(lead)) {
-        await updateJob(db, lead.id, {
-          stage: "paused",
-          status: "screening_review",
-          contact_status: contactStatus,
-          contact_confidence: contactConfidence,
-          contact_evidence: JSON.stringify(contactEvidence),
-          attempts,
-          last_error: screeningHoldReason(lead),
-          next_run_at: addDays(1),
-        });
-        return {
-          found: false,
-          published: 0,
-          prospectAdded: 0,
-          notified,
-          job: await readJob(db, lead.id),
-        };
-      }
       // Agen Publish 1 — hanya mengirim Telegram. Tidak menulis Prospek.
       const telegram = await sendPublishTelegram(db, row, env, settings, lead);
       if (telegram.ok) {
@@ -2750,25 +2731,6 @@ async function advanceJob(db, row, env, settings, ownerId) {
           last_error:
             "PIC, nomor PIC, atau koordinat entitas belum tervalidasi; lead dikembalikan ke Klarifikasi.",
           next_run_at: exhausted ? addDays(1) : addMinutes(RESEARCH_RETRY_MINUTES),
-        });
-        return {
-          found: false,
-          published: 0,
-          prospectAdded: 0,
-          notified,
-          job: await readJob(db, lead.id),
-        };
-      }
-      if (screeningReviewRequired(lead)) {
-        await updateJob(db, lead.id, {
-          stage: "paused",
-          status: "screening_review",
-          contact_status: contactStatus,
-          contact_confidence: contactConfidence,
-          contact_evidence: JSON.stringify(contactEvidence),
-          attempts,
-          last_error: screeningHoldReason(lead),
-          next_run_at: addDays(1),
         });
         return {
           found: false,
@@ -3072,7 +3034,6 @@ async function readRobotDiagnostics(db) {
     if (clean(lead.validationStatus) !== "verified") {
       blockers.validationStatus += 1;
     }
-    if (screeningReviewRequired(lead)) blockers.screening += 1;
   }
   const diagnostics = {
     appState,

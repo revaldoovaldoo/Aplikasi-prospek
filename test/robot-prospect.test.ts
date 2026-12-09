@@ -814,21 +814,15 @@ test("Prospek robot tidak dibuang hanya karena e-mail/website kosong", () => {
   assert.equal(isLeadPublishable(lead as never), true);
 });
 
-test("publish Prospek menolak review OpenSanctions yang belum dikonfirmasi", async () => {
-  const result = await publishLeadToProspect(null as never, "owner-1", {
-    id: "lead-review",
-    name: "Hotel Contoh",
-    contactName: "Budi",
-    phone: "081234567890",
-    latitude: -6.2,
-    longitude: 106.8,
-    coordinateSource: "OpenStreetMap node",
+test("publish Prospek tidak menahan lead karena status sanksi review", async () => {
+  const result = await publishLeadToProspect(emptyProspectDb(), "owner-1", {
+    ...publishReadyLead,
     screeningStatus: "review",
   } as never);
-  assert.equal(result.added, false);
+  assert.equal(result.added, true, result.reason);
 });
 
-test("sinkronisasi menghapus Prospek robot yang review screening-nya belum dikonfirmasi", () => {
+test("sinkronisasi mempertahankan Prospek robot yang review screening-nya belum dikonfirmasi", () => {
   const data = {
     companies: [
       {
@@ -853,7 +847,9 @@ test("sinkronisasi menghapus Prospek robot yang review screening-nya belum dikon
       screeningStatus: "review",
     } as never,
   ]);
-  assert.deepEqual(next.companies, []);
+  // Lead sudah terbit; status sanksi tetap tersimpan di record, bukan alasan
+  // menghapusnya dari Prospek.
+  assert.deepEqual(next.companies.map((company) => company.id), ["co_review"]);
 });
 
 test("error kuota tidak menghapus Prospek lama tetapi tetap menahan publish", () => {
@@ -1098,16 +1094,16 @@ test("tinjauan manual dapat melepas penahanan error 402 tanpa mengubah status sc
   );
 });
 
-test("publish Prospek menolak screening disabled/kosong tanpa konfirmasi", async () => {
+test("screening disabled/kosong tidak menahan publish", async () => {
   for (const screeningStatus of ["disabled", ""]) {
-    const result = await publishLeadToProspect(null as never, "owner-1", {
-      ...lead,
+    const result = await publishLeadToProspect(emptyProspectDb(), "owner-1", {
+      ...publishReadyLead,
       screeningStatus,
     } as never);
     assert.equal(
       result.added,
-      false,
-      `publish ${screeningStatus || "kosong"} harus ditolak`,
+      true,
+      `publish ${screeningStatus || "kosong"}: ${result.reason}`,
     );
   }
 });

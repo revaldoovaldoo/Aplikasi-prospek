@@ -756,39 +756,11 @@ export function syncRobotCompanies(
   data: Database,
   leads: CorporateLead[],
 ): Database {
-  // Screening yang belum dikonfirmasi juga berlaku surut untuk record robot
-  // lama. Record yang sudah punya penawaran dipertahankan agar dokumen bisnis
-  // tidak hilang; record robot tanpa penawaran tidak boleh tetap di Prospek.
-  // Error operasional (mis. kuota 402) tidak menghapus record lama: gate
-  // publish tetap menahan lead, tetapi kegagalan billing bukan temuan risiko.
-  const blockedLeadIds = new Set(
-    leads
-      .filter(
-        (lead) =>
-          screeningReviewRequired(lead) && screeningState(lead) !== "error",
-      )
-      .map((lead) => lead.id),
-  );
-  // Status `validationStatus` tidak dipakai untuk membuang record robot.
-  // Publish Agent 2 di server sudah memutuskan penerbitan dengan gate yang
-  // sama (PIC, nomor PIC terikat, koordinat, screening). Menghapus di sini
-  // membuat hasil publish hilang dari Prospek setiap halaman dibuka: 30 job
-  // berstatus done, tetapi Prospek hanya menyisakan 7 record.
-  const quotedCompanyIds = new Set(
-    (data.quotes || [])
-      .filter((quote) => quote.quoteFile)
-      .map((quote) => quote.companyId),
-  );
-  const keptCompanies = data.companies.filter(
-    (company) =>
-      !isRobotCompany(company) ||
-      !company.sourceLeadId ||
-      !blockedLeadIds.has(company.sourceLeadId) ||
-      quotedCompanyIds.has(company.id),
-  );
-  if (keptCompanies.length !== data.companies.length) {
-    data = { ...data, companies: keptCompanies };
-  }
+  // Record robot tidak dibuang di sini. Publish Agent 2 di server sudah
+  // memutuskan penerbitan dengan gate yang sama (PIC, nomor PIC terikat,
+  // e-mail, koordinat). Menghapus di browser membuat hasil publish hilang
+  // setiap halaman dibuka: 30 job berstatus done, tetapi Prospek hanya
+  // menyisakan 7 record.
 
   const complete = leads.filter(isLeadPublishable);
   if (complete.length === 0) return data;

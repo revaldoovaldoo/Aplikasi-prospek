@@ -58,6 +58,31 @@ export function formatPicPhones(value, limit = 2) {
   return selectPicPhones(value, limit).join(" / ");
 }
 
+/** Nomor seluler Indonesia: 08xx, 628xx, +628xx. */
+export function isMobilePhone(value) {
+  const digits = digitsOf(value);
+  if (digits.length < 9 || digits.length > 16) return false;
+  const local = digits.startsWith("62") ? digits.slice(2) : digits.replace(/^0+/, "");
+  return /^8\d{7,13}$/.test(local);
+}
+
+/** Nomor seluler PIC pertama, atau string kosong. */
+export function selectMobilePhone(value) {
+  return splitPicPhones(value).find(isMobilePhone) || "";
+}
+
+/** Nomor kantor/entitas pertama (bukan seluler), atau string kosong. */
+export function selectEntityPhone(value) {
+  return (
+    splitPicPhones(value).find(
+      (candidate) =>
+        !isMobilePhone(candidate) &&
+        digitsOf(candidate).length >= 8 &&
+        digitsOf(candidate).length <= 16,
+    ) || ""
+  );
+}
+
 export function validPicPhone(value) {
   return Boolean(selectPicPhone(value));
 }

@@ -36,6 +36,8 @@ import { collectOpenOsintEvidence } from "./openosint.js";
 import { screenLeadSanctions } from "./screening.js";
 import {
   formatPicPhones,
+  selectEntityPhone,
+  selectMobilePhone,
   selectPicPhones,
   validPicPhone,
 } from "./phone.js";
@@ -723,7 +725,7 @@ async function runPanel(lead, env) {
   });
   const contactPromise = exaAnswer(env, {
     model: "exa-pro",
-    query: `Cari PIC yang dapat mengambil keputusan di ${prompt}. Prioritas: ${decisionRoles}. Temukan nama lengkap, jabatan, e-mail, dan nomor telepon/WhatsApp yang dipublikasikan di website resmi, halaman tim, LinkedIn profesional publik, atau direktori bisnis. Nomor PIC harus nomor yang secara eksplisit dihubungkan dengan nama/jabatan PIC; jangan memakai nomor kantor pusat, resepsionis, atau customer service jika ada nomor PIC langsung. Sebutkan sumber yang mendukung nama, jabatan, dan nomor tersebut.`,
+    query: `Cari PIC yang dapat mengambil keputusan di ${prompt}. Prioritas: ${decisionRoles}. Temukan nama lengkap, jabatan, e-mail, nomor HP/WhatsApp seluler PIC (awalan 08 atau +628), dan nomor kantor entitas bila ada. Nomor PIC harus nomor seluler yang secara eksplisit dihubungkan dengan nama/jabatan PIC; jangan memakai nomor kantor pusat, resepsionis, atau customer service sebagai nomor PIC. Nomor kantor tetap dicatat sebagai nomor entitas. Sebutkan sumber yang mendukung nama, jabatan, dan nomor tersebut.`,
     systemPrompt: `${COMMON_RULES} Anda adalah Contact Finder: fokus pada orang yang tepat, jabatan, e-mail, dan nomor telepon. Jangan memakai data pribadi non-bisnis. Jangan mengarang atau menggabungkan nama dari satu sumber dengan nomor dari sumber lain tanpa bukti yang menghubungkannya.`,
     outputSchema: CONTACT_SCHEMA,
   });
@@ -902,8 +904,15 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   // Petunjuk kandidat yang sudah dibaca dari sumber publik diprioritaskan,
   // lalu tetap diverifikasi terhadap halaman resmi. Panel tidak boleh
   // menimpa nomor PIC dengan nomor sekolah/kantor yang lebih generik.
+  // Tim Klarifikasi harus menemukan nomor seluler PIC yang bisa dihubungi
+  // langsung. Nomor kantor/sekolah/hotel disimpan terpisah sebagai nomor
+  // entitas, bukan sebagai nomor PIC.
   const phoneCandidate = clean(lead.phone || verifier.phone || contact.phone);
-  const phone = formatPicPhones(phoneCandidate, 2) || phoneCandidate;
+  const mobilePhone = selectMobilePhone(phoneCandidate);
+  const entityPhone =
+    selectEntityPhone(phoneCandidate) || clean(lead.entityPhone);
+  const phone =
+    mobilePhone || formatPicPhones(phoneCandidate, 1) || phoneCandidate;
   const personName = sanitizePicName(
     lead.contactName || verifier.personName || contact.personName,
   );
@@ -1231,6 +1240,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     website: website || lead.website,
     email: email || lead.email,
     phone: phone || lead.phone,
+    entityPhone: entityPhone || lead.entityPhone || "",
     contactName: sanitizePicName(personName || lead.contactName),
     contactRole: role || lead.contactRole,
     contactUrl,
@@ -1252,7 +1262,8 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   await db
     .prepare(
       `UPDATE corporate_leads
-       SET website = ?, email = ?, phone = ?, contact_name = ?, contact_role = ?,
+       SET website = ?, email = ?, phone = ?, entity_phone = ?,
+           contact_name = ?, contact_role = ?,
            contact_url = ?, contact_source = ?, latitude = ?, longitude = ?,
            coordinate_address = ?, coordinate_source = ?, validation_status = ?,
            validation_evidence = ?, validated_at = ?, ai_confidence = ?,
@@ -1264,6 +1275,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
       nextLead.website,
       nextLead.email,
       nextLead.phone,
+      nextLead.entityPhone || "",
       nextLead.contactName,
       nextLead.contactRole,
       nextLead.contactUrl,

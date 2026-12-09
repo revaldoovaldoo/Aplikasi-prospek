@@ -427,6 +427,7 @@ const SCHEMA_SQL = [
     category TEXT NOT NULL,
     email TEXT NOT NULL DEFAULT '',
     phone TEXT NOT NULL DEFAULT '',
+    entity_phone TEXT NOT NULL DEFAULT '',
     website TEXT NOT NULL DEFAULT '',
     contact_name TEXT NOT NULL DEFAULT '',
     contact_role TEXT NOT NULL DEFAULT '',
@@ -496,6 +497,7 @@ export async function ensureCorporateSchema(db) {
       // Kolom kontak person IT ditambahkan bertahap agar database lama tetap aman.
       for (const column of [
         "area TEXT NOT NULL DEFAULT ''",
+        "entity_phone TEXT NOT NULL DEFAULT ''",
         "contact_name TEXT NOT NULL DEFAULT ''",
         "contact_role TEXT NOT NULL DEFAULT ''",
         "contact_url TEXT NOT NULL DEFAULT ''",
@@ -759,6 +761,7 @@ export function rowToLead(row) {
     category: row.category,
     email: row.email || "",
     phone: row.phone || "",
+    entityPhone: row.entity_phone || "",
     website: row.website || "",
     contactName: sanitizePicName(row.contact_name),
     contactRole: row.contact_role || "",
@@ -891,6 +894,16 @@ export function boundPicPhoneEvidence(personName, phone, url) {
 }
 
 /** Gate publikasi: bukti nomor PIC harus terikat ke nama PIC, bukan nomor umum. */
+/**
+ * Halaman bukti PIC: URL tempat nama dan nomor PIC ditemukan. Dipakai bila
+ * ringkasan bukti tidak tersimpan dalam bentuk teks, supaya syarat "nama PIC,
+ * nomor, halaman bukti, koordinat" tetap terpenuhi.
+ */
+export function picProofPage(lead = {}) {
+  const url = clean(lead.contactUrl) || clean(lead.contactSource);
+  return /^https?:\/\/[^\s]+\.[^\s]+/i.test(url) ? url : "";
+}
+
 export function hasBoundPicPhoneEvidence(lead = {}) {
   return (Array.isArray(lead.validationEvidence) ? lead.validationEvidence : []).some(
     (item) =>
