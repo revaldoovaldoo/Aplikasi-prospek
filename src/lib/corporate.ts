@@ -769,14 +769,11 @@ export function syncRobotCompanies(
       )
       .map((lead) => lead.id),
   );
-  // Prospek robot hanya boleh memuat lead yang dinyatakan verified oleh
-  // Klarifikasi. Lead partial/missing yang sudah terlanjur masuk dikeluarkan
-  // saat sinkronisasi, kecuali record tersebut sudah punya penawaran.
-  const invalidLeadIds = new Set(
-    leads
-      .filter((lead) => lead.validationStatus !== "verified")
-      .map((lead) => lead.id),
-  );
+  // Status `validationStatus` tidak dipakai untuk membuang record robot.
+  // Publish Agent 2 di server sudah memutuskan penerbitan dengan gate yang
+  // sama (PIC, nomor PIC terikat, koordinat, screening). Menghapus di sini
+  // membuat hasil publish hilang dari Prospek setiap halaman dibuka: 30 job
+  // berstatus done, tetapi Prospek hanya menyisakan 7 record.
   const quotedCompanyIds = new Set(
     (data.quotes || [])
       .filter((quote) => quote.quoteFile)
@@ -786,8 +783,7 @@ export function syncRobotCompanies(
     (company) =>
       !isRobotCompany(company) ||
       !company.sourceLeadId ||
-      (!blockedLeadIds.has(company.sourceLeadId) &&
-        !invalidLeadIds.has(company.sourceLeadId)) ||
+      !blockedLeadIds.has(company.sourceLeadId) ||
       quotedCompanyIds.has(company.id),
   );
   if (keptCompanies.length !== data.companies.length) {

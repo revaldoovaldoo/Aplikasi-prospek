@@ -1750,9 +1750,16 @@ function isRobotProspectCompany(company) {
 
 // Kolom yang benar-benar dipakai gate audit. Dipakai dua query: job terkirim
 // dan padanan murah dari outbox yang stempelnya gagal tersalin.
+// Semua kolom yang dibaca rowToLead harus ikut dipilih. Sebelum ini kolom
+// e-mail, peran PIC, dan bukti tidak terbaca, sehingga setiap lead yang sudah
+// terkirim selalu dianggap gagal gate dan tidak pernah kembali ke Prospek.
 const AUDIT_SENT_SELECT = `
-  SELECT l.id AS lead_id, l.name, l.city, l.area, l.contact_name, l.phone,
+  SELECT l.id AS lead_id, l.name, l.city, l.area, l.category, l.email, l.phone,
+         l.website, l.contact_name, l.contact_role, l.contact_url, l.contact_source,
          l.latitude, l.longitude, l.coordinate_address, l.coordinate_source,
+         l.validation_status, l.validation_evidence, l.validated_at, l.ai_confidence,
+         l.screening_status, l.screening_evidence, l.screening_checked_at,
+         l.screening_reviewed_at, l.screening_reviewed_by,
          j.stage AS job_stage, j.attempts AS job_attempts,
          j.last_error AS job_last_error
   FROM corporate_robot_jobs j
@@ -1871,12 +1878,12 @@ export async function auditTelegramProspects(db, ownerId, preloadedCompanies) {
     else if (!sanitizePicName(row.contact_name)) reason = "Nama PIC kosong.";
     else if (!validPicPhone(row.phone)) {
       reason = "Nomor PIC kosong atau tidak valid.";
-    } else if (!coordinateReadyForPublish(rowToLead(row))) {
+    } else if (!coordinateReadyForPublish(auditRowToLead(row))) {
       reason = "Koordinat entitas belum tepat atau belum dikonfirmasi.";
     } else if (row.job_stage === "publish_prospect") {
       queued += 1;
       continue;
-    } else if (!prospectLeadReady(rowToLead(row))) {
+    } else if (!prospectLeadReady(auditRowToLead(row))) {
       // Rekonsiliasi hanya boleh mengantrekan ulang lead yang benar-benar lolos
       // gate Publish. Dulu syarat audit lebih longgar daripada gate, sehingga
       // lead ditarik kembali ke publish_prospect setiap tick, gagal gate, lalu
@@ -2036,6 +2043,69 @@ export async function auditProspectTelegramHistory(db, ownerId, preloadedCompani
   };
 }
 
+/**
+ * Kembalikan record Prospek untuk job yang sudah `done`. Record ini pernah
+ * ditulis Publish Agent 2, lalu dibuang oleh aturan lama di browser yang
+ * menghapus Prospek robot berstatus partial. Fungsi ini tidak menerbitkan
+ * lead baru; ia hanya menyusun ulang record dari lead yang sudah terbit dan
+ * datanya masih lengkap.
+ */
+export async function restorePublishedProspects(db, ownerId, limit = 5) {
+  if (!ownerId) return { checked: 0, restored: 0, skipped: 0 };
+  await ensureRobotSchema(db);
+  const size = Math.max(1, Math.min(25, Number(limit) || 5));
+  let rows = [];
+  try {
+    rows =
+      (
+        await db
+          .prepare(
+            `${AUDIT_SENT_SELECT}
+             WHERE j.stage = 'done'
+             ORDER BY COALESCE(j.published_at, '') ASC`,
+          )
+          .all()
+      ).results ?? [];
+  } catch (error) {
+    return {
+      checked: 0,
+      restored: 0,
+      skipped: 0,
+      error: error instanceof Error ? error.message : "unknown error",
+    };
+  }
+  const companies = (await readProspectCompanies(db, ownerId)) ?? [];
+  const present = new Set(
+    companies.map((company) => clean(company?.sourceLeadId)).filter(Boolean),
+  );
+  let checked = 0;
+  let restored = 0;
+  let skipped = 0;
+  for (const row of rows) {
+    if (restored >= size) break;
+    const lead = auditRowToLead(row);
+    const leadId = clean(lead.id);
+    if (!leadId) continue;
+    checked += 1;
+    if (present.has(leadId)) continue;
+    const result = await enqueuePublish(() =>
+      publishLeadToProspect(db, ownerId, lead, { restore: true }),
+    );
+    if (result.added || result.updated) {
+      restored += 1;
+      present.add(leadId);
+    } else {
+      skipped += 1;
+    }
+  }
+  return { checked, restored, skipped, rows: rows.length, error: "" };
+}
+
+/** Baris audit memakai alias `lead_id`; rowToLead membaca kolom `id`. */
+function auditRowToLead(row) {
+  return rowToLead({ ...row, id: row.lead_id || row.id });
+}
+
 const PROSPECT_AUDIT_META_KEY = "robot_prospect_audit";
 
 function prospectAuditMetaKey(ownerId) {
@@ -2142,9 +2212,19 @@ export async function reconcileTelegramProspects(db, ownerId, options = {}) {
  * pemilik robot. Ini dilakukan server-side agar hasil robot langsung tersedia
  * di aplikasi.
  */
-export async function publishLeadToProspect(db, ownerId, lead) {
+export async function publishLeadToProspect(db, ownerId, lead, options = {}) {
   if (!ownerId) return { added: false, reason: "Pemilik robot belum ditentukan." };
-  if (!prospectLeadReady(lead)) {
+  // `restore` hanya dipakai untuk menyusun ulang record yang sudah pernah
+  // diterbitkan Publish Agent 2 lalu hilang. Gate identitas tetap berlaku
+  // untuk semua lead baru.
+  if (options.restore) {
+    if (!sanitizePicName(lead.contactName) || !validPicPhone(lead.phone)) {
+      return { added: false, reason: "Nama PIC atau nomor PIC tidak tersedia." };
+    }
+    if (screeningReviewRequired(lead)) {
+      return { added: false, reason: screeningHoldReason(lead) };
+    }
+  } else if (!prospectLeadReady(lead)) {
     return {
       added: false,
       reason:
@@ -2520,7 +2600,7 @@ async function advanceJob(db, row, env, settings, ownerId) {
       // Klarifikasi selesai bila nama PIC, nomor PIC, dan koordinat entitas
       // benar-benar tervalidasi—bukan hanya karena field-nya terisi. Stage
       // berikutnya hanya mengirim Telegram; stage ini tidak menulis Prospek.
-      if (telegramLeadReady(lead) && contactStatus === "verified") {
+      if (telegramLeadReady(lead)) {
         found = true;
         stage = "publish_telegram";
         await updateJob(db, lead.id, {
@@ -2562,7 +2642,10 @@ async function advanceJob(db, row, env, settings, ownerId) {
     }
 
     if (stage === "publish_telegram") {
-      if (contactStatus !== "verified" || !clarificationValid(lead)) {
+      // Gate identitas cukup memakai clarificationValid: nama PIC, nomor PIC
+      // terikat satu halaman, e-mail (PIC atau perusahaan), koordinat entitas,
+      // dan screening. Status `verified` hanyalah mutu data tambahan.
+      if (!clarificationValid(lead)) {
         attempts += 1;
         const exhausted = attempts >= 3;
         const nextStage = exhausted ? "paused" : "clarification";
@@ -2650,7 +2733,10 @@ async function advanceJob(db, row, env, settings, ownerId) {
     }
 
     if (stage === "publish_prospect") {
-      if (contactStatus !== "verified" || !clarificationValid(lead)) {
+      // Gate identitas cukup memakai clarificationValid: nama PIC, nomor PIC
+      // terikat satu halaman, e-mail (PIC atau perusahaan), koordinat entitas,
+      // dan screening. Status `verified` hanyalah mutu data tambahan.
+      if (!clarificationValid(lead)) {
         attempts += 1;
         const exhausted = attempts >= 3;
         const nextStage = exhausted ? "paused" : "clarification";
@@ -3074,10 +3160,37 @@ export async function probeScreening(env = {}, options = {}) {
   };
 }
 
-export async function getCronHealth(db) {
+export async function getCronHealth(db, options = {}) {
   if (!db) return { ok: false, lastTick: "", lastRun: "", lastRunStats: null };
   await ensureCorporateSchema(db);
   await ensureRobotSchema(db);
+  // `reconcile`: perbaikan langsung dari endpoint diagnosa. Lead yang sudah
+  // terkirim Telegram tetapi tidak ada di Prospek masuk kembali ke antrean
+  // Publish Agent 2. Tanpa pemicu manual, perbaikan ini menunggu jadwal tick.
+  let prospectRepair = null;
+  if (options.reconcile) {
+    const settings = await db
+      .prepare(
+        "SELECT owner_id, auto_publish FROM corporate_robot_settings ORDER BY updated_at DESC LIMIT 1",
+      )
+      .first()
+      .catch(() => null);
+    const ownerId = clean(settings?.owner_id);
+    prospectRepair = ownerId
+      ? await reconcileTelegramProspects(db, ownerId).catch((error) => ({
+          error: error instanceof Error ? error.message : "unknown error",
+        }))
+      : { error: "Pemilik robot belum ditentukan." };
+    if (ownerId) {
+      const restore = await restorePublishedProspects(db, ownerId, 25).catch((error) => ({
+        error: error instanceof Error ? error.message : "unknown error",
+      }));
+      prospectRepair = { ...(prospectRepair || {}), restore };
+    }
+    if (prospectRepair && "requeued" in prospectRepair) {
+      prospectRepair = { ...prospectRepair, autoPublish: Boolean(settings?.auto_publish) };
+    }
+  }
   const last = await db
     .prepare(
       "SELECT started_at, finished_at, checked, found, published, notified, error FROM corporate_robot_runs ORDER BY started_at DESC LIMIT 1",
@@ -3100,6 +3213,7 @@ export async function getCronHealth(db) {
       : null,
     screening: await readScreeningStats(db).catch(() => null),
     diagnostics: await readRobotDiagnostics(db).catch(() => null),
+    ...(prospectRepair ? { prospectRepair } : {}),
   };
 }
 
@@ -3755,6 +3869,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
   let whatsappSent = 0;
   let lastError = "";
   let prospectSync = null;
+  let prospectRestore = null;
   let coordinateRepair = null;
   let screeningBackfill = null;
   const updated = [];
@@ -3797,6 +3912,15 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       return null;
     });
     if (prospectSync && prospectSync.skipped) prospectSync = null;
+    // Kembalikan record Prospek yang hilang karena aturan hapus lama di
+    // browser. Beberapa record per tick supaya kuota tulis D1 tetap kecil.
+    prospectRestore = await restorePublishedProspects(db, ownerId, 3).catch((error) => {
+      console.error(
+        "corporate_robot_prospect_restore_error",
+        error instanceof Error ? error.message : "unknown error",
+      );
+      return null;
+    });
     const selectedLeadIds = (Array.isArray(options.leadIds) ? options.leadIds : [])
       .map((id) => clean(String(id || "")))
       .filter(Boolean)
@@ -3965,6 +4089,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       remaining: Number(remainingRow?.total || 0),
       error: lastError,
       prospectSync,
+      prospectRestore,
       coordinateRepair,
       screeningBackfill,
       updated,

@@ -889,7 +889,11 @@ async function handleCorporateRobotCronHealth(request, env) {
       });
       return json({ ok: true, probe });
     }
-    return json(await getCronHealth(env.DB));
+    return json(
+      await getCronHealth(env.DB, {
+        reconcile: url.searchParams.get("reconcile") === "1",
+      }),
+    );
   } catch {
     return json({ ok: false, lastTick: "", lastRun: "" }, 502);
   }

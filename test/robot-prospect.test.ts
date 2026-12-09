@@ -312,7 +312,7 @@ test("Penulis Prospek memperbarui lead yang sudah ada tanpa duplikat", async () 
   assert.equal(data.companies[0].contactName, "Budi Santoso");
 });
 
-test("Sinkronisasi mengeluarkan Prospek robot yang tidak lagi valid", () => {
+test("Sinkronisasi mempertahankan Prospek robot yang sudah terbit", () => {
   const data = {
     companies: [
       {
@@ -329,7 +329,9 @@ test("Sinkronisasi mengeluarkan Prospek robot yang tidak lagi valid", () => {
   const next = syncRobotCompanies(data as never, [
     { ...lead, validationStatus: "partial" } as never,
   ]);
-  assert.equal(next.companies.length, 0);
+  // Lead partial dengan bukti lengkap sudah diterbitkan Publish Agent 2;
+  // membukanya di browser tidak boleh menghapus record dari Prospek.
+  assert.equal(next.companies.length, 1);
 });
 
 test("Sinkronisasi robot tidak menimpa koordinat yang sudah dikoreksi", () => {
