@@ -27,7 +27,9 @@ permissions:
 
 concurrency:
   group: corporate-robot
-  cancel-in-progress: false
+  # Job lama memakai setelan lama (2 lead per tick). Saat alur kerja diubah,
+  # job baru harus langsung mengambil alih agar setelan baru dipakai.
+  cancel-in-progress: true
 
 jobs:
   tick:
