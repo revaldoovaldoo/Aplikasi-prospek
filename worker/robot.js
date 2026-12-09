@@ -16,6 +16,7 @@
 
 import {
   coordinateReadyForPublish,
+  exaAnswer,
   ensureCorporateSchema,
   hasBoundPicPhoneEvidence,
   picEmailReady,
@@ -637,6 +638,36 @@ async function ensureJobs(db) {
     .bind(now, now)
     .run();
   await writeCachedJson(db, ENSURE_JOBS_MARKER_KEY, true);
+}
+
+/**
+ * Buka kembali sebagian lead yang berhenti setelah 3 percobaan. Tanpa ini,
+ * job `paused/waiting` tidak pernah dicoba lagi meski perbaikan gate dan
+ * screening sudah berubah. Dua belas lead per jam cukup untuk menguji ulang
+ * tanpa menghabiskan kuota riset.
+ */
+async function healPausedJobs(db) {
+  if (await readCachedJson(db, "robot_paused_heal_at", 60 * 60 * 1000)) {
+    return { requeued: 0 };
+  }
+  const now = nowIso();
+  const result = await db
+    .prepare(
+      `UPDATE corporate_robot_jobs
+       SET stage = 'clarification', status = 'needs_validation', attempts = 0,
+           last_error = '', next_run_at = ?, updated_at = ?
+       WHERE lead_id IN (
+         SELECT lead_id FROM corporate_robot_jobs
+         WHERE stage = 'paused' AND status = 'waiting' AND attempts >= 3
+         ORDER BY next_run_at ASC
+         LIMIT 12
+       )`,
+    )
+    .bind(now, now)
+    .run()
+    .catch(() => null);
+  await writeCachedJson(db, "robot_paused_heal_at", true);
+  return { requeued: Number(result?.meta?.changes || 0) };
 }
 
 const NEED_DEFINITIONS = [
@@ -2839,6 +2870,163 @@ export async function markCronTick(db) {
   await writeMeta(db, "robot_last_cron_tick", nowIso());
 }
 
+/**
+ * Ringkasan antrean untuk pemeriksaan cepat. Tidak memuat nama, nomor, atau
+ * e-mail lead; hanya tahap, status, jumlah, dan teks alasan yang dipakai kode.
+ */
+async function readRobotDiagnostics(db) {
+  const cached = await readCachedJson(db, "robot_diagnostics_cache", 5 * 60 * 1000);
+  if (cached) return cached;
+  const stages = await db
+    .prepare(
+      "SELECT stage, status, COUNT(*) AS total FROM corporate_robot_jobs GROUP BY stage, status ORDER BY total DESC",
+    )
+    .all()
+    .catch(() => ({ results: [] }));
+  const errors = await db
+    .prepare(
+      "SELECT last_error, COUNT(*) AS total FROM corporate_robot_jobs WHERE last_error <> '' GROUP BY last_error ORDER BY total DESC LIMIT 8",
+    )
+    .all()
+    .catch(() => ({ results: [] }));
+  const screeningError = await db
+    .prepare(
+      "SELECT screening_evidence FROM corporate_leads WHERE screening_status = 'error' AND screening_checked_at <> '' ORDER BY screening_checked_at DESC LIMIT 1",
+    )
+    .first()
+    .catch(() => null);
+  let screeningSample = "";
+  try {
+    const parsed = JSON.parse(screeningError?.screening_evidence || "[]");
+    screeningSample = clean(Array.isArray(parsed) ? parsed[0] : "").slice(0, 240);
+  } catch {
+    screeningSample = "";
+  }
+  const outbox = await db
+    .prepare(
+      "SELECT status, COUNT(*) AS total FROM corporate_telegram_outbox GROUP BY status",
+    )
+    .all()
+    .catch(() => ({ results: [] }));
+  // Ringkasan Prospek per pemilik: jumlah record dan berapa yang berasal dari
+  // robot. Dipakai untuk memastikan agen Publish 2 menulis ke akun yang benar.
+  const states = await db
+    .prepare("SELECT user_id, payload FROM app_state LIMIT 5")
+    .all()
+    .catch(() => ({ results: [] }));
+  const appState = (states.results ?? []).map((row) => {
+    let companies = 0;
+    let robotCompanies = 0;
+    try {
+      const data = JSON.parse(row.payload);
+      const list = Array.isArray(data?.companies) ? data.companies : [];
+      companies = list.length;
+      robotCompanies = list.filter((item) => clean(item?.sourceLeadId)).length;
+    } catch {
+      /* payload rusak tidak boleh menggagalkan diagnostik */
+    }
+    return {
+      owner: `${String(row.user_id || "").slice(0, 8)}…`,
+      companies,
+      robotCompanies,
+    };
+  });
+  const ready = await db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN validation_status = 'verified' THEN 1 ELSE 0 END) AS verified,
+         SUM(CASE WHEN validation_status = 'partial' THEN 1 ELSE 0 END) AS partial,
+         SUM(CASE WHEN contact_name <> '' AND phone <> '' AND email <> ''
+                   AND latitude <> 0 AND longitude <> 0
+                   AND screening_status = 'clear' THEN 1 ELSE 0 END) AS ready
+       FROM corporate_leads`,
+    )
+    .first()
+    .catch(() => null);
+  const diagnostics = {
+    appState,
+    readyLeads: {
+      verified: Number(ready?.verified || 0),
+      partial: Number(ready?.partial || 0),
+      ready: Number(ready?.ready || 0),
+    },
+    screeningSample,
+    stages: (stages.results ?? []).map((row) => ({
+      stage: clean(row.stage),
+      status: clean(row.status),
+      total: Number(row.total || 0),
+    })),
+    errors: (errors.results ?? []).map((row) => ({
+      error: clean(row.last_error).slice(0, 200),
+      total: Number(row.total || 0),
+    })),
+    outbox: (outbox.results ?? []).map((row) => ({
+      status: clean(row.status),
+      total: Number(row.total || 0),
+    })),
+  };
+  await writeCachedJson(db, "robot_diagnostics_cache", diagnostics);
+  return diagnostics;
+}
+
+/** Uji Exa Answer (panel riset) dari dalam Worker. */
+export async function probeAnswer(env = {}) {
+  const started = Date.now();
+  const result = await exaAnswer(env, {
+    model: "exa-pro",
+    query:
+      "Sebutkan nama dan jabatan pimpinan Bank Mandiri di Jakarta beserta sumbernya.",
+    systemPrompt: "Jawab singkat dari sumber publik yang dapat dibuka.",
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["personName"],
+      properties: { personName: { type: "string" } },
+    },
+  });
+  return {
+    keySet: Boolean(clean(env.EXA_API_KEY)),
+    ok: Boolean(result.answer),
+    sample: clean(result.answer?.personName || "").slice(0, 80),
+    error: result.error || "",
+    citations: Array.isArray(result.citations) ? result.citations.length : 0,
+    ms: Date.now() - started,
+  };
+}
+
+/** Uji Exa dari dalam Worker untuk memastikan pencarian publik masih hidup. */
+export async function probeExa(env = {}) {
+  const started = Date.now();
+  const result = await exaSearch(
+    env,
+    "Bank Mandiri kantor pusat Jakarta website resmi",
+    { numResults: 3 },
+  );
+  return {
+    keySet: Boolean(clean(env.EXA_API_KEY)),
+    enabled: result.enabled !== false,
+    results: Array.isArray(result.results) ? result.results.length : 0,
+    error: result.error || "",
+    ms: Date.now() - started,
+  };
+}
+
+/** Uji screening dari dalam Worker. Dipakai untuk memeriksa sumber daftar. */
+export async function probeScreening(env = {}) {
+  const started = Date.now();
+  const result = await screenLeadSanctions(
+    { name: "Banco Nacional de Cuba", contactName: "" },
+    env,
+  );
+  return {
+    status: result.status,
+    evidence: result.evidence,
+    lists: result.lists || [],
+    names: result.names || 0,
+    ms: Date.now() - started,
+  };
+}
+
 export async function getCronHealth(db) {
   if (!db) return { ok: false, lastTick: "", lastRun: "", lastRunStats: null };
   await ensureCorporateSchema(db);
@@ -2863,6 +3051,8 @@ export async function getCronHealth(db) {
           error: last.error || "",
         }
       : null,
+    screening: await readScreeningStats(db).catch(() => null),
+    diagnostics: await readRobotDiagnostics(db).catch(() => null),
   };
 }
 
@@ -3542,6 +3732,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
     notified += preflight.sent;
 
     await ensureJobs(db);
+    const pausedHeal = await healPausedJobs(db).catch(() => ({ requeued: 0 }));
     // Perbaiki titik pusat wilayah yang tersisa secara bertahap. Ini tidak
     // memakai panel AI dan tidak mengubah status validasi lead.
     coordinateRepair = await repairCorporateCoordinates(db, 10).catch((error) => {
@@ -3682,7 +3873,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
 
     // Backfill screening berjalan setelah antrean utama selesai, sehingga
     // lead lama tidak memperlambat atau memblokir pekerjaan robot baru.
-    screeningBackfill = await backfillCorporateScreening(db, env, 3).catch(
+    screeningBackfill = await backfillCorporateScreening(db, env, 10).catch(
       (error) => {
         console.error(
           "corporate_robot_screening_backfill_error",

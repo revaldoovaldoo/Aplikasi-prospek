@@ -62,9 +62,13 @@ tiga daftar resmi langsung dari sumbernya:
 
 | Daftar | Sumber | Format |
 | --- | --- | --- |
-| OFAC SDN | `https://www.treasury.gov/ofac/downloads/sdn.csv` | CSV |
-| OFAC ALT (alias) | `https://www.treasury.gov/ofac/downloads/alt.csv` | CSV |
-| UN Consolidated | `https://scsanctions.un.org/resources/xml/en/name/consolidated.xml` | XML |
+| OFAC SDN + alias | `https://data.opensanctions.org/datasets/latest/us_ofac_sdn/names.txt` | teks, 1,4 MB |
+| UN Consolidated | `https://scsanctions.un.org/resources/xml/en/name/consolidated.xml` | XML, 2,2 MB |
+| Cadangan nama PBB | `https://data.opensanctions.org/datasets/latest/un_sc_sanctions/names.txt` | teks |
+
+Situs Treasury menolak koneksi dari Cloudflare (HTTP 525), jadi daftar OFAC
+dibaca dari salinan OpenSanctions di CDN Cloudflare. Isinya nama dan alias
+yang sama.
 
 Nama perusahaan dan nama PIC dicocokkan di dalam Worker, jadi tidak dikirim
 ke pihak ketiga. Daftar disimpan di memori isolate selama 12 jam.

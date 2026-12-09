@@ -17,17 +17,24 @@
  * Lead yang cocok tetap ditahan sampai manusia meninjau bukti di Robot AI.
  */
 
-const OFAC_SDN_URL = "https://www.treasury.gov/ofac/downloads/sdn.csv";
-const OFAC_ALT_URL = "https://www.treasury.gov/ofac/downloads/alt.csv";
+// Treasury menolak koneksi dari Cloudflare (HTTP 525), jadi daftar OFAC
+// dibaca dari salinan OpenSanctions yang berada di CDN Cloudflare. Nama dan
+// aliasnya sama; satu nama per baris dan ukurannya 1,4 MB.
+const OFAC_NAMES_URL =
+  "https://data.opensanctions.org/datasets/latest/us_ofac_sdn/names.txt";
+const OFAC_DATASET_PAGE = "https://www.opensanctions.org/datasets/us_ofac_sdn/";
 const UN_LIST_URL =
   "https://scsanctions.un.org/resources/xml/en/name/consolidated.xml";
+// Cadangan bila XML PBB lambat: salinan nama dari CDN yang sama.
+const UN_NAMES_URL =
+  "https://data.opensanctions.org/datasets/latest/un_sc_sanctions/names.txt";
 const UN_LIST_PAGE =
   "https://main.un.org/securitycouncil/en/content/un-sc-consolidated-list";
 const USER_AGENT =
   "CorporateEngine/1.0 (sanctions screening; +https://site-112732548e6d4039b0803f571aea6817.freebuff.page)";
 
 const INDEX_TTL_MS = 12 * 60 * 60 * 1000;
-const REQUEST_TIMEOUT_MS = 20_000;
+const REQUEST_TIMEOUT_MS = 12_000;
 const DEFAULT_THRESHOLD = 0.88;
 const MAX_MATCHES_PER_QUERY = 3;
 
@@ -122,37 +129,6 @@ export function nameScore(left, right) {
   return (2 * shared) / (setA.size + setB.size);
 }
 
-/** Pisahkan satu baris CSV yang memakai tanda kutip ganda. */
-function splitCsvLine(line) {
-  const values = [];
-  let current = "";
-  let quoted = false;
-  for (let index = 0; index < line.length; index += 1) {
-    const char = line[index];
-    if (quoted) {
-      if (char === '"') {
-        if (line[index + 1] === '"') {
-          current += '"';
-          index += 1;
-        } else {
-          quoted = false;
-        }
-      } else {
-        current += char;
-      }
-    } else if (char === '"') {
-      quoted = true;
-    } else if (char === ",") {
-      values.push(current);
-      current = "";
-    } else {
-      current += char;
-    }
-  }
-  values.push(current);
-  return values.map((value) => clean(value)).map((value) => value);
-}
-
 function makeEntry({ name, type, list, ref, program, url }) {
   const tokens = nameTokens(name);
   if (!tokens.length) return null;
@@ -167,65 +143,19 @@ function makeEntry({ name, type, list, ref, program, url }) {
   };
 }
 
-function ofacUrl(entNum) {
-  return `https://sanctionssearch.ofac.treas.gov/Details.aspx?id=${encodeURIComponent(entNum)}`;
-}
-
-function ofacProgram(value) {
-  return clean(value)
-    .replace(/[[\]]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/** OFAC SDN: ent_num, nama, tipe, program, ... */
-export function parseOfacSdnCsv(text) {
+/** Daftar nama, satu nama per baris (nama utama dan alias). */
+export function parseNameList(text, options = {}) {
+  const list = clean(options.list) || "OFAC SDN";
+  const url = clean(options.url) || OFAC_DATASET_PAGE;
   const entries = [];
-  const byId = new Map();
+  const seen = new Set();
   for (const line of String(text || "").split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const columns = splitCsvLine(line);
-    if (columns.length < 4) continue;
-    const entNum = columns[0];
-    const name = columns[1];
-    if (!entNum || !name || name === "-0-") continue;
-    const type = /^individual$/i.test(columns[2]) ? "individual" : "entity";
-    const entry = makeEntry({
-      name,
-      type,
-      list: "OFAC SDN",
-      ref: entNum,
-      program: ofacProgram(columns[3]),
-      url: ofacUrl(entNum),
-    });
-    if (!entry) continue;
-    entries.push(entry);
-    if (!byId.has(entNum)) byId.set(entNum, entry);
-  }
-  return { entries, byId };
-}
-
-/** OFAC ALT: ent_num, alt_num, alt_type, alt_name, alt_remarks */
-export function parseOfacAltCsv(text, primaryById = new Map()) {
-  const entries = [];
-  for (const line of String(text || "").split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const columns = splitCsvLine(line);
-    if (columns.length < 4) continue;
-    const entNum = columns[0];
-    const altType = columns[2].toLowerCase();
-    const altName = columns[3];
-    if (!altName || altName === "-0-") continue;
-    if (altType && !altType.includes("aka")) continue;
-    const base = primaryById.get(entNum);
-    const entry = makeEntry({
-      name: altName,
-      type: base?.type || "entity",
-      list: "OFAC ALT",
-      ref: entNum,
-      program: base?.program || "",
-      url: base?.url || ofacUrl(entNum),
-    });
+    const name = clean(line);
+    if (name.length < 3) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry = makeEntry({ name, type: "entity", list, ref: "", program: "", url });
     if (entry) entries.push(entry);
   }
   return entries;
@@ -364,36 +294,40 @@ async function fetchText(url) {
 }
 
 async function loadSanctionsIndex() {
-  const [sdn, alt, un] = await Promise.allSettled([
-    fetchText(OFAC_SDN_URL),
-    fetchText(OFAC_ALT_URL),
+  const [ofac, unXml, unNames] = await Promise.allSettled([
+    fetchText(OFAC_NAMES_URL),
     fetchText(UN_LIST_URL),
+    fetchText(UN_NAMES_URL),
   ]);
 
   const entries = [];
   const lists = [];
   const failures = [];
 
-  if (sdn.status === "fulfilled") {
-    const parsed = parseOfacSdnCsv(sdn.value);
-    entries.push(...parsed.entries);
-    const aliases =
-      alt.status === "fulfilled"
-        ? parseOfacAltCsv(alt.value, parsed.byId)
-        : [];
-    entries.push(...aliases);
-    lists.push("OFAC SDN/ALT");
+  if (ofac.status === "fulfilled") {
+    entries.push(
+      ...parseNameList(ofac.value, {
+        list: "OFAC SDN",
+        url: OFAC_DATASET_PAGE,
+      }),
+    );
+    lists.push("OFAC SDN");
   } else {
-    failures.push(`OFAC SDN (${sdn.reason?.message || "gagal"})`);
+    failures.push(`OFAC SDN (${ofac.reason?.message || "gagal"})`);
   }
-  if (alt.status === "rejected") {
-    failures.push(`OFAC ALT (${alt.reason?.message || "gagal"})`);
-  }
-  if (un.status === "fulfilled") {
-    entries.push(...parseUnConsolidatedXml(un.value));
+  if (unXml.status === "fulfilled") {
+    entries.push(...parseUnConsolidatedXml(unXml.value));
+    lists.push("UN Consolidated");
+  } else if (unNames.status === "fulfilled") {
+    entries.push(
+      ...parseNameList(unNames.value, {
+        list: "UN Consolidated",
+        url: UN_LIST_PAGE,
+      }),
+    );
     lists.push("UN Consolidated");
   } else {
-    failures.push(`UN Consolidated (${un.reason?.message || "gagal"})`);
+    failures.push(`UN Consolidated (${unXml.reason?.message || "gagal"})`);
   }
 
   if (lists.length === 0) {

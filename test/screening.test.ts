@@ -6,26 +6,20 @@ import {
   findSanctionsMatches,
   nameScore,
   normalizeName,
-  parseOfacAltCsv,
-  parseOfacSdnCsv,
+  parseNameList,
   parseUnConsolidatedXml,
   resetSanctionsIndexCache,
   screeningConfigured,
   screenLeadSanctions,
 } from "../worker/screening.js";
 
-const PADDING = "-0-\n".repeat(300);
-
-const SDN_CSV = [
-  '36,"AEROCARIBBEAN AIRLINES",-0- ,"CUBA",-0- ,-0- ,-0- ,-0- ,-0- ,-0- ,-0- ,-0- ',
-  '123,"BUDI SANTOSO","individual","SDGT",-0- ,-0- ,-0- ,-0- ,-0- ,-0- ,-0- ,-0- ',
-  '456,"PT KARYA ABADI SEJAHTERA","entity","SDGT",-0- ,-0- ,-0- ,-0- ,-0- ,-0- ,-0- ,-0- ',
-].join("\n") + `\n${PADDING}`;
-
-const ALT_CSV = [
-  '123,7,"aka","BUDI S",-0- ',
-  '456,9,"aka","KARYA ABADI",-0- ',
-].join("\n") + `\n${PADDING}`;
+const OFAC_NAMES = [
+  "AEROCARIBBEAN AIRLINES",
+  "BUDI SANTOSO",
+  "PT KARYA ABADI SEJAHTERA",
+  "KARYA ABADI",
+  ...Array.from({ length: 200 }, (_, index) => `FILLER COMPANY ${index + 1}`),
+].join("\n");
 
 const UN_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <CONSOLIDATED_LIST dateGenerated="2026-12-09T00:00:00.000Z">
@@ -54,14 +48,40 @@ const UN_XML = `<?xml version="1.0" encoding="UTF-8"?>
   ${" ".repeat(1200)}
 </CONSOLIDATED_LIST>`;
 
+const UN_NAMES = ["ABU NASHUK", ...Array.from({ length: 200 }, (_, index) => `UN FILLER ${index + 1}`)].join(
+  "\n",
+);
+
 function sampleIndex() {
-  const sdn = parseOfacSdnCsv(SDN_CSV);
-  const aliases = parseOfacAltCsv(ALT_CSV, sdn.byId);
   return buildSanctionsIndex([
-    ...sdn.entries,
-    ...aliases,
+    ...parseNameList(OFAC_NAMES, {
+      list: "OFAC SDN",
+      url: "https://www.opensanctions.org/datasets/us_ofac_sdn/",
+    }),
     ...parseUnConsolidatedXml(UN_XML),
   ]);
+}
+
+function stubSources(t: { after: (fn: () => void) => void }) {
+  const originalFetch = globalThis.fetch;
+  resetSanctionsIndexCache();
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("us_ofac_sdn/names.txt")) {
+      return new Response(OFAC_NAMES, { status: 200 });
+    }
+    if (url.includes("consolidated.xml")) {
+      return new Response(UN_XML, { status: 200 });
+    }
+    if (url.includes("un_sc_sanctions")) {
+      return new Response(UN_NAMES, { status: 200 });
+    }
+    return new Response("", { status: 404 });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    resetSanctionsIndexCache();
+  });
 }
 
 test("nama dibandingkan tanpa kata badan hukum dan tanda baca", () => {
@@ -91,20 +111,20 @@ test("query screening hanya memuat nama perusahaan dan nama PIC", () => {
   assert.equal(JSON.stringify(queries).includes("812"), false);
 });
 
-test("OFAC SDN, alias OFAC, dan UN Consolidated masuk ke satu indeks", () => {
+test("daftar OFAC dan UN masuk ke satu indeks", () => {
   const index = sampleIndex();
   assert.ok(index.names >= 7);
+
   const matches = findSanctionsMatches(index, "Budi Santoso");
   assert.equal(matches.length, 1);
   assert.equal(matches[0].caption, "BUDI SANTOSO");
   assert.equal(matches[0].score, 1);
   assert.ok(matches[0].topics.includes("OFAC SDN"));
-  assert.match(matches[0].url, /sanctionssearch\.ofac\.treas\.gov/);
 
-  const alias = findSanctionsMatches(index, "Abu Nashuk");
-  assert.equal(alias.length, 1);
-  assert.ok(alias[0].topics.includes("UN Consolidated"));
-  assert.match(alias[0].id, /SDi\.007/);
+  const aliases = findSanctionsMatches(index, "Abu Nashuk");
+  assert.equal(aliases.length, 1);
+  assert.ok(aliases[0].topics.includes("UN Consolidated"));
+  assert.match(aliases[0].id, /SDi\.007/);
 });
 
 test("nama yang tidak ada di daftar tidak dianggap kandidat", () => {
@@ -114,19 +134,7 @@ test("nama yang tidak ada di daftar tidak dianggap kandidat", () => {
 });
 
 test("screening lead memakai daftar yang diunduh tanpa key", async (t) => {
-  const originalFetch = globalThis.fetch;
-  resetSanctionsIndexCache();
-  globalThis.fetch = (async (input) => {
-    const url = String(input);
-    if (url.includes("sdn.csv")) return new Response(SDN_CSV, { status: 200 });
-    if (url.includes("alt.csv")) return new Response(ALT_CSV, { status: 200 });
-    if (url.includes("consolidated.xml")) return new Response(UN_XML, { status: 200 });
-    return new Response("", { status: 404 });
-  }) as typeof fetch;
-  t.after(() => {
-    globalThis.fetch = originalFetch;
-    resetSanctionsIndexCache();
-  });
+  stubSources(t);
 
   const review = await screenLeadSanctions(
     { name: "Karya Abadi", contactName: "Budi Santoso" },
@@ -144,6 +152,35 @@ test("screening lead memakai daftar yang diunduh tanpa key", async (t) => {
   );
   assert.equal(clear.status, "clear");
   assert.match(clear.evidence[0], /tidak ada kecocokan/);
+});
+
+test("cadangan nama PBB dipakai bila XML daftar PBB gagal", async (t) => {
+  const originalFetch = globalThis.fetch;
+  resetSanctionsIndexCache();
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("us_ofac_sdn/names.txt")) {
+      return new Response(OFAC_NAMES, { status: 200 });
+    }
+    if (url.includes("consolidated.xml")) {
+      return new Response("", { status: 503 });
+    }
+    if (url.includes("un_sc_sanctions")) {
+      return new Response(UN_NAMES, { status: 200 });
+    }
+    return new Response("", { status: 404 });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    resetSanctionsIndexCache();
+  });
+
+  const result = await screenLeadSanctions(
+    { name: "Hotel Nusantara Jaya", contactName: "Abu Nashuk" },
+    {},
+  );
+  assert.equal(result.status, "review");
+  assert.ok(result.lists.includes("UN Consolidated"));
 });
 
 test("daftar yang gagal diunduh menjadi error, bukan clear", async (t) => {

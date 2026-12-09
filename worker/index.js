@@ -30,6 +30,9 @@ import {
   ensureCronOwner,
   getCronHealth,
   getRobotStatus,
+  probeAnswer,
+  probeExa,
+  probeScreening,
   markCronTick,
   maybeRunCorporateRobot,
   retryStuckTelegram,
@@ -871,6 +874,19 @@ async function handleCorporateRobotCronHealth(request, env) {
     });
   }
   try {
+    const url = new URL(request.url);
+    // Uji manual: memastikan daftar sanksi bisa diunduh dari dalam Worker.
+    const probeKind = url.searchParams.get("probe");
+    if (probeKind === "answer") {
+      return json({ ok: true, probe: await probeAnswer(env) });
+    }
+    if (probeKind === "exa") {
+      return json({ ok: true, probe: await probeExa(env) });
+    }
+    if (probeKind === "1") {
+      const probe = await probeScreening(env);
+      return json({ ok: true, probe });
+    }
     return json(await getCronHealth(env.DB));
   } catch {
     return json({ ok: false, lastTick: "", lastRun: "" }, 502);
