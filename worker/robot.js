@@ -35,10 +35,9 @@ import {
 } from "./research.js";
 import { openosintConfigured } from "./openosint.js";
 import {
-  opensanctionsConfigured,
-  opensanctionsQuotaCooldown,
-  screenLeadOpenSanctions,
-} from "./opensanctions.js";
+  screeningConfigured,
+  screenLeadSanctions,
+} from "./screening.js";
 import { formatPicPhones, validPicPhone } from "./phone.js";
 import {
   sendWhatsAppTemplate,
@@ -66,32 +65,37 @@ const RECONCILE_MIN_INTERVAL_MS = 30 * 60 * 1000;
 const ROBOT_SCHEMA_VERSION = "3";
 const DEFAULT_TELEGRAM_PHONE = "+6285156590261";
 const MAX_APP_STATE_CHARS = 1_500_000;
+// Baris terakhir setiap laporan Publisher Agent 1. Pengguna memakai label ini
+// untuk memilih lead yang harus ditelepon, jadi teksnya tetap dan seragam.
+const TELEGRAM_STATUS_LABEL = "Need to call";
 
 /**
- * Struktur 11 agen: 3 Finding, 5 Klarifikasi (3 Exa + OpenOSINT native +
- * OpenSanctions), dan 3 Publish dengan pekerjaan terpisah (Telegram, WhatsApp,
- * dan Prospek). OpenOSINT berjalan langsung di Worker melalui DNS-over-HTTPS
- * dan RDAP; OpenSanctions memakai API /match bila kredensial tersedia.
+ * Struktur 8 agen sesuai bagan pengguna:
+ * - Finding: 2 agen (Profil Entitas, Sinyal Publik);
+ * - Klarifikasi & Validasi: 4 agen (Scout, Contact Finder, Verifier, Screening);
+ * - Publish: 2 agen (Kurir Telegram, Penulis Prospek).
+ *
+ * Mesin lain tetap dipakai sebagai tool, bukan agen terpisah: Penilai
+ * Kebutuhan (rule engine) dipakai bersama kedua agen Finding; OpenOSINT
+ * (DNS/RDAP) dan daftar sanksi resmi dipakai agen Screening; kode draft WhatsApp
+ * tetap ada tetapi tidak termasuk tim Publish, supaya himpunan data Telegram
+ * dan Prospek selalu sama.
  */
-const AGENT_BLUEPRINT = {
+export const AGENT_BLUEPRINT = {
   finding: [
     {
       id: "finding-profile",
-      name: "Profil Entitas",
-      role: "Membaca website resmi, alamat, dan sinyal operasional.",
+      name: "Finding Agent 1 · Profil Entitas",
+      role: "Membaca website resmi, alamat, kontak publik, dan sinyal operasional.",
       provider: "Website publik (gratis)",
+      tools: ["Website publik", "Penilai Kebutuhan"],
     },
     {
       id: "finding-signals",
-      name: "Sinyal Publik",
-      role: "Mencari sinyal internet, jaringan, dan ekspansi dari sumber publik.",
+      name: "Finding Agent 2 · Sinyal Publik",
+      role: "Mencari sinyal internet, jaringan, dan ekspansi; berbagi antrean dengan Agent 1 agar satu entitas tidak dicari dua kali.",
       provider: "Exa Search",
-    },
-    {
-      id: "finding-qualifier",
-      name: "Penilai Kebutuhan",
-      role: "Menggabungkan bukti dan menghitung skor kebutuhan.",
-      provider: "Rule engine (gratis)",
+      tools: ["Exa Search", "Penilai Kebutuhan"],
     },
   ],
   clarification: [
@@ -104,46 +108,34 @@ const AGENT_BLUEPRINT = {
     {
       id: "clarification-contact",
       name: "Contact Finder",
-      role: "Nama PIC, jabatan, e-mail, dan nomor telepon.",
+      role: "Nama PIC, jabatan, nomor PIC, dan e-mail PIC.",
       provider: "Exa Answer",
     },
     {
       id: "clarification-verifier",
       name: "Verifier",
-      role: "Verifikasi independen, konflik data, dan sitasi.",
+      role: "Verifikasi independen: nama PIC harus cocok dengan nomor, e-mail, website, dan koordinat; konflik data dicatat.",
       provider: "Exa Answer",
     },
     {
-      id: "clarification-openosint",
-      name: "OpenOSINT",
-      role: "Memeriksa DNS dan registrasi domain secara pasif setelah klarifikasi menerima domain resmi.",
-      provider: "OpenOSINT native (DNS/RDAP)",
-    },
-    {
-      id: "clarification-opensanctions",
-      name: "OpenSanctions",
-      role: "Menyaring nama perusahaan dan nama PIC terhadap daftar sanksi, debarment, dan PEP sebagai bukti review; bukan verifikasi nomor/e-mail.",
-      provider: "OpenSanctions /match",
+      id: "clarification-screening",
+      name: "Screening & Gate",
+      role: "Memeriksa DNS/RDAP domain resmi dan menyaring nama entitas/PIC terhadap daftar sanksi; menahan lead berisiko sebelum Publish.",
+      provider: "OpenOSINT + daftar sanksi resmi (gratis)",
+      tools: ["OpenOSINT (DNS/RDAP)", "OFAC SDN/ALT + UN Consolidated"],
     },
   ],
   publish: [
     {
       id: "publish-telegram",
-      name: "Kurir Telegram",
-      role: "Mengirim tujuh baris lengkap setelah Klarifikasi menerima lead; tepat satu kali per lead.",
+      name: "Publisher Agent 1 · Kurir Telegram",
+      role: "Mengirim laporan tujuh baris berstatus Need to call; tepat satu kali per lead.",
       provider: "Telegram Bot API (gratis)",
     },
     {
-      id: "publish-whatsapp",
-      name: "Agen WhatsApp",
-      role: "Draft: menggali kebutuhan PIC, menawarkan layanan tanpa harga, lalu membuat ringkasan handoff ke WhatsApp pribadi.",
-      provider: "Draft — WhatsApp Cloud API",
-      draft: true,
-    },
-    {
       id: "publish-prospect",
-      name: "Penulis Prospek",
-      role: "Menulis informasi lead yang sudah diklarifikasi ke daftar Prospek.",
+      name: "Publisher Agent 2 · Penulis Prospek",
+      role: "Menulis lead yang sama ke daftar Prospek; isi dan jumlahnya harus sama dengan Kurir Telegram.",
       provider: "D1 / data aplikasi",
     },
   ],
@@ -174,15 +166,13 @@ function agentStructure(env = {}, telegramConfigured = false) {
           : agent.provider,
     })),
     clarification: AGENT_BLUEPRINT.clarification.map((agent) => {
-      if (agent.id === "clarification-openosint") {
-        return { ...agent, active: true };
-      }
-      if (agent.id === "clarification-opensanctions") {
-        const active = opensanctionsConfigured(env);
+      if (agent.id === "clarification-screening") {
+        // OpenOSINT dan daftar sanksi berjalan native di Worker, tanpa API key
+        // dan tanpa kuota, jadi agen ini selalu aktif.
         return {
           ...agent,
-          active,
-          provider: active ? agent.provider : "OpenSanctions (belum aktif)",
+          active: true,
+          provider: "OpenOSINT + daftar sanksi resmi (OFAC, UN)",
         };
       }
       return {
@@ -193,18 +183,11 @@ function agentStructure(env = {}, telegramConfigured = false) {
     }),
     publish: AGENT_BLUEPRINT.publish.map((agent) => ({
       ...agent,
-      active:
-        agent.id === "publish-telegram"
-          ? Boolean(telegramConfigured)
-          : agent.id === "publish-whatsapp"
-            ? whatsapp
-            : true,
+      active: agent.id === "publish-telegram" ? Boolean(telegramConfigured) : true,
       provider:
         agent.id === "publish-telegram" && !telegramConfigured
           ? "Telegram (belum aktif)"
-          : agent.id === "publish-whatsapp" && !whatsapp
-            ? "Draft — WhatsApp Cloud API (belum aktif)"
-            : agent.provider,
+          : agent.provider,
     })),
   };
 }
@@ -435,6 +418,45 @@ async function writeMeta(db, key, value) {
     .run();
 }
 
+// Cache ringan di memori isolate. Panel memanggil status robot berulang kali,
+// dan setiap panggilan dulu memindai seluruh lead dan job. Kuota baca D1
+// bulanan pernah habis karena itu, jadi angka ringkasan disimpan sebentar.
+// Cache sengaja tidak menulis ke D1 agar snapshot pemilik tetap hanya SELECT.
+const ENSURE_JOBS_TTL_MS = 5 * 60 * 1000;
+const STATS_CACHE_TTL_MS = 5 * 60 * 1000;
+const SCREENING_STATS_TTL_MS = 10 * 60 * 1000;
+const STATS_CACHE_KEY = "robot_stats_cache";
+const SCREENING_STATS_CACHE_KEY = "robot_screening_stats_cache";
+const ENSURE_JOBS_MARKER_KEY = "robot_jobs_ensured_at";
+
+const runtimeCache = new WeakMap();
+
+function cacheFor(db) {
+  let entry = runtimeCache.get(db);
+  if (!entry) {
+    entry = new Map();
+    runtimeCache.set(db, entry);
+  }
+  return entry;
+}
+
+/** Cache di memori isolate; tidak menulis D1 dan tidak menambah kuota baca. */
+async function readCachedJson(db, key, ttlMs) {
+  if (!db || typeof db !== "object") return null;
+  const entry = cacheFor(db).get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= ttlMs) {
+    cacheFor(db).delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+async function writeCachedJson(db, key, value) {
+  if (!db || typeof db !== "object") return;
+  cacheFor(db).set(key, { at: Date.now(), value });
+}
+
 /**
  * Hitung pekerjaan yang benar-benar jatuh tempo. Dipakai agar tick robot tidak
  * menulis apa pun saat antrean, outbox, dan screening sudah kosong.
@@ -454,18 +476,14 @@ export async function robotDueWorkCounts(db, env = {}) {
       )
       .bind(now)
       .first();
-    let screening = 0;
-    if (opensanctionsConfigured(env)) {
-      const cooldown = await opensanctionsQuotaCooldown(db);
-      if (!cooldown.blocked) {
-        const row = await db
-          .prepare(
-            "SELECT COUNT(*) AS total FROM corporate_leads WHERE screening_status = '' AND screening_reviewed_at = ''",
-          )
-          .first();
-        screening = Number(row?.total || 0);
-      }
-    }
+    // Screening sanksi tidak butuh key atau kuota, jadi lead yang belum
+    // diperiksa selalu dihitung sebagai pekerjaan yang siap dijalankan.
+    const screeningRow = await db
+      .prepare(
+        "SELECT COUNT(*) AS total FROM corporate_leads WHERE screening_status IN ('', 'disabled', 'error') AND screening_reviewed_at = ''",
+      )
+      .first();
+    const screening = Number(screeningRow?.total || 0);
     return {
       jobs: Number(jobs?.total || 0),
       outbox: Number(outbox?.total || 0),
@@ -544,6 +562,9 @@ export async function updateRobotSettings(db, ownerId, input = {}) {
 
 async function ensureJobs(db) {
   const now = nowIso();
+  if (await readCachedJson(db, ENSURE_JOBS_MARKER_KEY, ENSURE_JOBS_TTL_MS)) {
+    return;
+  }
   // Job yang lead-nya sudah tidak ada lagi tidak boleh ikut dihitung sebagai
   // antrean. Tanpa pembersihan ini, angka robot bisa lebih besar dari
   // Corporate Engine dan membuat progres terlihat salah.
@@ -588,6 +609,34 @@ async function ensureJobs(db) {
     )
     .bind(now)
     .run();
+  // Kedua agen Finding berbagi satu antrean. Bila satu entitas muncul dua kali
+  // di Corporate Engine (dua elemen OSM, tambahan manual, atau kota berbeda
+  // dengan nama sama), job kedua diparkir di stage 'duplicate' agar kedua agen
+  // tidak mencari entitas yang sama dan Prospek tidak menerima dua record.
+  await db
+    .prepare(
+      `UPDATE corporate_robot_jobs
+       SET stage = 'duplicate', status = 'duplicate',
+           last_error = 'Nama dan kota yang sama sudah diantrekan pada lead lain; digabung agar tidak dicari dua kali.',
+           next_run_at = ?, updated_at = ?
+       WHERE stage = 'finding'
+         AND EXISTS (
+           SELECT 1
+           FROM corporate_robot_jobs j
+           JOIN corporate_leads other ON other.id = j.lead_id
+           JOIN corporate_leads mine ON mine.id = corporate_robot_jobs.lead_id
+           WHERE j.lead_id <> corporate_robot_jobs.lead_id
+             AND j.stage <> 'duplicate'
+             AND lower(trim(other.name)) = lower(trim(mine.name))
+             AND lower(trim(other.city)) = lower(trim(mine.city))
+             AND (j.created_at < corporate_robot_jobs.created_at
+                  OR (j.created_at = corporate_robot_jobs.created_at
+                      AND j.lead_id < corporate_robot_jobs.lead_id))
+         )`,
+    )
+    .bind(now, now)
+    .run();
+  await writeCachedJson(db, ENSURE_JOBS_MARKER_KEY, true);
 }
 
 const NEED_DEFINITIONS = [
@@ -1458,7 +1507,7 @@ function clarificationValid(lead) {
 }
 
 function telegramLeadReady(lead) {
-  // Publish tidak boleh jalan selama hasil OpenSanctions berisiko tinggi
+  // Publish tidak boleh jalan selama hasil screening sanksi berisiko tinggi
   // belum dikonfirmasi manusia di Robot AI, atau selama Klarifikasi belum
   // menyatakan identitas PIC/e-mail valid.
   return clarificationValid(lead) && !screeningReviewRequired(lead);
@@ -1486,14 +1535,24 @@ export function buildTelegramMessage(lead) {
     [clean(lead.area), clean(lead.city)].filter(Boolean).join(", ") ||
     TELEGRAM_PLACEHOLDER;
   const entity = categoryLabel(lead.category);
+  // Urutan baris mengikuti bagan Publisher Agent 1: nama entitas, PIC, nomor,
+  // e-mail, website, koordinat, lalu status kunjungan. Alamat entitas ikut
+  // pada baris koordinat supaya jumlah baris tetap tujuh.
+  const coordinateLine =
+    location && mapsUrl !== TELEGRAM_PLACEHOLDER
+      ? `${mapsUrl} — ${escapeHtml(location)}`
+      : mapsUrl;
+  const role = clean(lead.contactRole);
   return [
     `Nama ${entity} : ${escapeHtml(clean(lead.name) || TELEGRAM_PLACEHOLDER)}`,
-    `Titik Koordinat : ${mapsUrl}`,
-    `Lokasi : ${escapeHtml(location)}`,
-    `Nama PIC : ${escapeHtml(sanitizePicName(lead.contactName))}`,
+    `Nama PIC : ${escapeHtml(sanitizePicName(lead.contactName))}${
+      role ? ` (${escapeHtml(role)})` : ""
+    }`,
     `Nomor PIC : ${escapeHtml(formatPicPhones(lead.phone, 2))}`,
     `Alamat E-mail : ${escapeHtml(clean(lead.email) || TELEGRAM_PLACEHOLDER)}`,
     `Alamat Website ${entity} : ${escapeHtml(clean(lead.website) || TELEGRAM_PLACEHOLDER)}`,
+    `Titik Koordinat : ${coordinateLine}`,
+    `Status : ${TELEGRAM_STATUS_LABEL}`,
   ].join("\n");
 }
 
@@ -1740,6 +1799,8 @@ export async function auditTelegramProspects(db, ownerId, preloadedCompanies) {
     return {
       telegramSent: sent.length,
       inProspect: 0,
+      missingInProspect: sent.length,
+      missingInTelegram: 0,
       queued: 0,
       eligible: 0,
       notEligible: sent.length,
@@ -1804,9 +1865,21 @@ export async function auditTelegramProspects(db, ownerId, preloadedCompanies) {
       eligibleLeadIds.push(leadId);
     }
   }
+  // Arah sebaliknya: record Prospek hasil robot yang belum punya pesan
+  // Telegram. Dihitung dari daftar Prospek yang sudah dimuat, jadi tidak ada
+  // pembacaan D1 tambahan. Dipakai untuk memastikan kedua agen Publish
+  // menerbitkan himpunan yang sama.
+  const sentIds = new Set(sent.map((row) => clean(row.lead_id)).filter(Boolean));
+  let missingInTelegram = 0;
+  for (const company of companies) {
+    const leadId = clean(company?.sourceLeadId);
+    if (leadId && !sentIds.has(leadId)) missingInTelegram += 1;
+  }
   return {
     telegramSent: sent.length,
     inProspect,
+    missingInProspect: Math.max(0, sent.length - inProspect),
+    missingInTelegram,
     queued,
     eligible: eligibleLeadIds.length,
     notEligible: reasons.length,
@@ -2387,7 +2460,7 @@ async function advanceJob(db, row, env, settings, ownerId) {
         : [];
       attempts += 1;
 
-      // Lead dengan hasil OpenSanctions berisiko tinggi ditahan di review
+      // Lead dengan hasil screening sanksi berisiko tinggi ditahan di review
       // manusia. Robot tetap memproses lead lain; lead ini baru dilanjutkan
       // setelah tombol konfirmasi ditekan di Robot AI.
       if (screeningReviewRequired(lead)) {
@@ -2427,12 +2500,9 @@ async function advanceJob(db, row, env, settings, ownerId) {
           last_error: "",
           next_run_at: nowIso(),
         });
-        await enqueueWhatsAppOutreach(db, lead).catch((error) => {
-          console.error(
-            "corporate_robot_whatsapp_enqueue_error",
-            error instanceof Error ? error.message : "unknown error",
-          );
-        });
+        // Tim Publish hanya berisi dua agen. Agen WhatsApp tidak lagi
+        // diantrekan otomatis supaya himpunan lead Telegram dan Prospek tetap
+        // identik; kode draft WhatsApp tetap tersimpan untuk dipakai manual.
         continue;
       }
 
@@ -2680,6 +2750,8 @@ async function advanceJob(db, row, env, settings, ownerId) {
 }
 
 export async function readStats(db) {
+  const cached = await readCachedJson(db, STATS_CACHE_KEY, STATS_CACHE_TTL_MS);
+  if (cached) return cached;
   const stageRows = await db
     .prepare(
       `SELECT j.stage, COUNT(*) AS total
@@ -2737,6 +2809,7 @@ export async function readStats(db) {
     .prepare("SELECT COUNT(*) AS total FROM corporate_leads")
     .first();
   stats.searches = Number(searches?.total || 0);
+  await writeCachedJson(db, STATS_CACHE_KEY, stats);
   return stats;
 }
 
@@ -2794,43 +2867,29 @@ export async function getCronHealth(db) {
 }
 
 /**
- * Backfill status screening untuk lead lama tanpa mengubah tahap robot.
- * Jalankan dalam batch kecil dari tick robot atau endpoint admin; lead yang
- * sudah punya status tidak disentuh agar hasil review tidak ter-flag ulang.
+ * Backfill dan penyembuhan status screening tanpa mengubah tahap robot.
+ * Lead tanpa status, nonaktif, atau error (termasuk sisa kuota 402 dari
+ * OpenSanctions) diperiksa ulang dengan daftar sanksi gratis. Hasil review
+ * manusia dan status clear tidak disentuh.
  */
 export async function backfillCorporateScreening(db, env = {}, limit = 5) {
-  if (!opensanctionsConfigured(env)) {
+  if (!screeningConfigured(env)) {
     return {
       skipped: true,
       checked: 0,
       review: 0,
       remaining: 0,
-      reason: "OPENSANCTIONS_API_KEY belum tersedia.",
+      reason: "Screening dimatikan lewat SCREENING_DISABLED.",
     };
   }
   await ensureCorporateSchema(db);
-  const cooldown = await opensanctionsQuotaCooldown(db);
-  if (cooldown.blocked) {
-    const remainingRow = await db
-      .prepare(
-        "SELECT COUNT(*) AS total FROM corporate_leads WHERE screening_status = '' AND screening_reviewed_at = ''",
-      )
-      .first()
-      .catch(() => null);
-    return {
-      skipped: true,
-      checked: 0,
-      review: 0,
-      remaining: Number(remainingRow?.total || 0),
-      reason: `OpenSanctions kuota/billing habis (HTTP 402); backfill ditunda sampai ${cooldown.until}.`,
-    };
-  }
   const size = Math.max(1, Math.min(25, Number(limit) || 5));
   const rows = await db
     .prepare(
       `SELECT id, name, contact_name
        FROM corporate_leads
-       WHERE screening_status = '' AND screening_reviewed_at = ''
+       WHERE screening_status IN ('', 'disabled', 'error')
+         AND screening_reviewed_at = ''
        ORDER BY RANDOM()
        LIMIT ?`,
     )
@@ -2840,8 +2899,7 @@ export async function backfillCorporateScreening(db, env = {}, limit = 5) {
   let review = 0;
   for (const row of rows.results ?? []) {
     try {
-      const result = await screenLeadOpenSanctions(
-        db,
+      const result = await screenLeadSanctions(
         { id: row.id, name: row.name, contactName: row.contact_name || "" },
         env,
       );
@@ -2873,7 +2931,7 @@ export async function backfillCorporateScreening(db, env = {}, limit = 5) {
   }
   const remainingRow = await db
     .prepare(
-      "SELECT COUNT(*) AS total FROM corporate_leads WHERE screening_status = '' AND screening_reviewed_at = ''",
+      "SELECT COUNT(*) AS total FROM corporate_leads WHERE screening_status IN ('', 'disabled', 'error') AND screening_reviewed_at = ''",
     )
     .first()
     .catch(() => null);
@@ -2886,6 +2944,12 @@ export async function backfillCorporateScreening(db, env = {}, limit = 5) {
 }
 
 async function readScreeningStats(db) {
+  const cached = await readCachedJson(
+    db,
+    SCREENING_STATS_CACHE_KEY,
+    SCREENING_STATS_TTL_MS,
+  );
+  if (cached) return cached;
   const row = await db
     .prepare(
       `SELECT
@@ -2900,7 +2964,7 @@ async function readScreeningStats(db) {
     )
     .first()
     .catch(() => null);
-  return {
+  const stats = {
     clear: Number(row?.clear_total || 0),
     review: Number(row?.review_total || 0),
     error: Number(row?.error_total || 0),
@@ -2909,10 +2973,12 @@ async function readScreeningStats(db) {
     unchecked: Number(row?.unchecked_total || 0),
     total: Number(row?.total || 0),
   };
+  await writeCachedJson(db, SCREENING_STATS_CACHE_KEY, stats);
+  return stats;
 }
 
 /**
- * Konfirmasi atau buka kembali flag review OpenSanctions. Konfirmasi tidak
+ * Konfirmasi atau buka kembali flag review sanksi. Konfirmasi tidak
  * mengubah hasil screening; ia hanya mencatat bahwa manusia sudah meninjau
  * bukti dan mengizinkan lead melanjutkan Publish.
  */
@@ -2934,7 +3000,7 @@ export async function reviewCorporateScreening(
   if (row.screening_status === "clear") {
     return {
       ok: false,
-      message: "Lead ini sudah lolos screening OpenSanctions.",
+      message: "Lead ini sudah lolos screening sanksi global.",
     };
   }
   // Review, error kuota, layanan nonaktif, dan status yang belum diperiksa
@@ -2965,7 +3031,7 @@ export async function reviewCorporateScreening(
       reviewedAt: now,
       message:
         row.screening_status === "review"
-          ? "Review OpenSanctions dikonfirmasi. Lead dilanjutkan ke Publish."
+          ? "Review sanksi global dikonfirmasi. Lead dilanjutkan ke Publish."
           : "Tinjauan manual screening dikonfirmasi. Lead dilanjutkan ke Publish.",
     };
   }
@@ -3091,34 +3157,49 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
       `${outbox.failed} pesan gagal, ${outbox.uncertain} tidak pasti, dan ${outbox.needsReview} perlu dicek. Pesan gagal dicoba ulang otomatis; pesan yang macet dapat dikirim ulang dari panel robot.`,
     );
   }
-  if (!opensanctionsConfigured(env)) {
+  if (screeningStats.pendingReview > 0) {
     notes.push(
-      "OpenSanctions belum aktif. Tambahkan OPENSANCTIONS_API_KEY di Sites → Secrets; robot tetap berjalan dan tidak memblokir lead sampai secret tersedia.",
-    );
-  } else if (screeningStats.pendingReview > 0) {
-    notes.push(
-      `${screeningStats.pendingReview} lead menunggu konfirmasi review OpenSanctions sebelum Publish. Buka detail lead di Robot AI untuk mengonfirmasi.`,
+      `${screeningStats.pendingReview} lead menunggu konfirmasi review sanksi sebelum Publish. Buka detail lead di Robot AI untuk mengonfirmasi.`,
     );
   }
   notes.push(
     "Scheduler 24/7 memakai GitHub Actions OIDC; tidak perlu repository secret tambahan.",
   );
   notes.push(
-    "Struktur 11 agen: 3 Finding (Profil Entitas, Sinyal Publik, Penilai Kebutuhan), 5 Klarifikasi (Scout, Contact Finder, Verifier, OpenOSINT, OpenSanctions), 3 Publish (Kurir Telegram, Agen WhatsApp, Penulis Prospek).",
+    "Struktur 8 agen: 2 Finding (Profil Entitas, Sinyal Publik), 4 Klarifikasi & Validasi (Scout, Contact Finder, Verifier, Screening & Gate), 2 Publish (Kurir Telegram, Penulis Prospek). Penilai Kebutuhan, OpenOSINT, dan daftar sanksi dipakai sebagai tool di dalam tim, bukan agen tambahan.",
   );
   notes.push(
-    "Klarifikasi memakai Exa Answer, OpenOSINT native untuk DNS/DNS-over-HTTPS dan RDAP domain, serta OpenSanctions untuk screening nama perusahaan/PIC terhadap sanksi, debarment, dan PEP; Finding memakai website publik gratis dan Exa Search. Tidak ada provider WormGPT/FraudGPT/GhostGPT/HackerGPT/Hexstrike.",
+    "Klarifikasi memakai Exa Answer, OpenOSINT native untuk DNS/DNS-over-HTTPS dan RDAP domain, serta screening sanksi bawaan Worker: daftar OFAC SDN/ALT dan UN Consolidated diunduh langsung tanpa API key, tanpa kuota, dan tanpa biaya. Finding memakai website publik gratis dan Exa Search. Tidak ada provider WormGPT/FraudGPT/GhostGPT/HackerGPT/Hexstrike.",
   );
   notes.push(
-    "Publish dipisah menjadi tiga pekerjaan: publish_telegram mengirim pesan, agen WhatsApp masih berupa draft yang belum membalas otomatis, dan publish_prospect menulis daftar Prospek. Telegram dikirim satu kali setelah Klarifikasi menerima lead.",
+    "Publish hanya dua agen: Publisher Agent 1 mengirim laporan Telegram (tujuh baris, status Need to call) dan Publisher Agent 2 menulis lead yang sama ke Prospek. Keduanya memakai gate yang sama, jadi isi dan jumlah lead yang terbit harus sama.",
   );
   notes.push(
-    "Draft agen WhatsApp hanya menyimpan balasan dengan status draft. Pengiriman template dan balasan otomatis belum diaktifkan sampai gateway, nomor, template, dan penyedia AI ditentukan.",
+    "Agen WhatsApp tidak termasuk tim Publish lagi dan tidak diantrekan otomatis. Draft percakapan WhatsApp tetap ada di kode, tetapi baru dipakai manual supaya himpunan lead Telegram dan Prospek tidak berbeda.",
   );
   notes.push(
     "Telegram mewajibkan nama PIC yang lolos gate (bukan resepsionis/customer service, bukan placeholder, bukan beberapa nama), peran yang bukan resepsionis/customer service, dan minimal satu nomor PIC valid. Sampai dua nomor (kontak perusahaan dan nomor PIC) ditampilkan pada baris Nomor PIC. E-mail atau website yang kosong memakai placeholder; koordinat selalu diisi dari titik entitas atau pusat wilayah lead. Pesan tetap tujuh baris.",
     "Penulis Prospek memakai syarat yang sama dengan Kurir Telegram: lead yang sudah terkirim langsung ditambahkan ke Prospek meski e-mail atau website belum tersedia.",
   );
+
+  // Dua agen Publish harus menerbitkan himpunan yang sama. Angka ini dihitung
+  // dari audit yang sudah tersimpan, jadi tidak menambah pembacaan D1.
+  const publishParity = prospectSync
+    ? {
+        telegramSent: Number(prospectSync.telegramSent || 0),
+        inProspect: Number(prospectSync.inProspect || 0),
+        missingInProspect: Number(prospectSync.missingInProspect || 0),
+        missingInTelegram: Number(prospectSync.missingInTelegram || 0),
+        inSync:
+          Number(prospectSync.missingInProspect || 0) === 0 &&
+          Number(prospectSync.missingInTelegram || 0) === 0,
+      }
+    : null;
+  if (publishParity && !publishParity.inSync) {
+    notes.push(
+      `Pemeriksaan kesamaan Publish: ${publishParity.missingInProspect} lead sudah dikirim ke Telegram tetapi belum ada di Prospek, dan ${publishParity.missingInTelegram} record Prospek belum punya pesan Telegram. Rekonsiliasi mengantrekan ulang yang lolos gate secara otomatis.`,
+    );
+  }
 
   return {
     enabled: true,
@@ -3131,7 +3212,7 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     whatsappOutbox,
     exaConfigured: Boolean(env.EXA_API_KEY),
     openosintConfigured: openosintConfigured(env),
-    opensanctionsConfigured: opensanctionsConfigured(env),
+    screeningConfigured: screeningConfigured(env),
     screeningStats,
     agents: agentStructure(env, config.configured),
     cronConfigured: true,
@@ -3149,6 +3230,7 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     stats,
     outbox,
     prospectSync,
+    publishParity,
     prospectHistory,
     jobs,
     notes,
@@ -3458,19 +3540,6 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       return { checked: 0, sent: 0 };
     });
     notified += preflight.sent;
-    const whatsappPreflight = await notifyPendingWhatsApp(
-      db,
-      env,
-      settings,
-      TELEGRAM_BATCH_LIMIT,
-    ).catch((error) => {
-      console.error(
-        "corporate_robot_whatsapp_preflight_error",
-        error instanceof Error ? error.message : "unknown error",
-      );
-      return { checked: 0, sent: 0 };
-    });
-    whatsappSent += whatsappPreflight.sent;
 
     await ensureJobs(db);
     // Perbaiki titik pusat wilayah yang tersisa secara bertahap. Ini tidak
@@ -3498,7 +3567,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
     // mencampurnya dengan antrean jatuh tempo lain. Ini membuat retrigger
     // manual deterministik untuk audit dan demo tiga vertical.
     // Satu lead per invokasi: riset memakai banyak subrequest (Exa, website,
-    // DNS, OpenSanctions). Memproses beberapa lead sekaligus membuat Cloudflare
+    // DNS, daftar sanksi). Memproses beberapa lead sekaligus membuat Cloudflare
     // menghentikan lead berikutnya dengan "Too many subrequests".
     const effectiveLimit = selectedLeadIds.length > 0 ? 1 : limit;
     if (selectedLeadIds.length > 0 && options.restartSelected) {
@@ -3610,19 +3679,6 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       TELEGRAM_BATCH_LIMIT,
     );
     notified += pending.sent;
-    const whatsappPending = await notifyPendingWhatsApp(
-      db,
-      env,
-      settings,
-      TELEGRAM_BATCH_LIMIT,
-    ).catch((error) => {
-      console.error(
-        "corporate_robot_whatsapp_pending_error",
-        error instanceof Error ? error.message : "unknown error",
-      );
-      return { checked: 0, sent: 0 };
-    });
-    whatsappSent += whatsappPending.sent;
 
     // Backfill screening berjalan setelah antrean utama selesai, sehingga
     // lead lama tidak memperlambat atau memblokir pekerjaan robot baru.

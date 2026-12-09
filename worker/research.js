@@ -6,7 +6,8 @@
  * 2. Contact Finder — PIC, jabatan, e-mail, nomor telepon (Exa Answer).
  * 3. Verifier       — memeriksa ulang temuan secara independen (Exa Answer).
  * 4. OpenOSINT      — DNS/RDAP pasif dari domain resmi (self-host opsional).
- * 5. OpenSanctions  — screening nama perusahaan/PIC terhadap sanksi/PEP.
+ * 5. Screening      — mencocokkan nama perusahaan/PIC dengan daftar sanksi
+ *                     resmi (OFAC SDN/ALT dan UN Consolidated) tanpa kuota.
  *
  * Hasil AI tidak langsung dipercaya. Worker memeriksa ulang website yang bisa
  * dibuka, kecocokan nama, domain/MX e-mail, nomor telepon, dan koordinat.
@@ -32,7 +33,7 @@ import {
   screeningFieldsForResearch,
 } from "./corporate.js";
 import { collectOpenOsintEvidence } from "./openosint.js";
-import { screenLeadOpenSanctions } from "./opensanctions.js";
+import { screenLeadSanctions } from "./screening.js";
 import {
   formatPicPhones,
   selectPicPhones,
@@ -906,11 +907,10 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const personName = sanitizePicName(
     lead.contactName || verifier.personName || contact.personName,
   );
-  // Agen Klarifikasi kelima: screening sanksi/PEP untuk nama perusahaan dan
-  // nama PIC. Ini bukan verifikasi kepemilikan nomor/e-mail; hasilnya menjadi
-  // bukti tambahan yang harus dibaca bersama bukti kontak lain.
-  const screening = await screenLeadOpenSanctions(
-    db,
+  // Agen Klarifikasi kelima: screening sanksi untuk nama perusahaan dan nama
+  // PIC. Ini bukan verifikasi kepemilikan nomor/e-mail; hasilnya menjadi bukti
+  // tambahan yang harus dibaca bersama bukti kontak lain.
+  const screening = await screenLeadSanctions(
     { ...lead, name: lead.name, contactName: personName },
     env,
   );

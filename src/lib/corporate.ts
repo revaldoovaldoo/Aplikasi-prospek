@@ -313,6 +313,8 @@ export interface CorporateRobotAgent {
   provider: string;
   active: boolean;
   draft?: boolean;
+  /** Mesin yang dipakai agen ini sebagai tool, bukan agen terpisah. */
+  tools?: string[];
 }
 
 export interface CorporateRobotAgents {
@@ -331,6 +333,14 @@ export interface CorporateRobotScreeningStats {
   total: number;
 }
 
+export interface CorporatePublishParity {
+  telegramSent: number;
+  inProspect: number;
+  missingInProspect: number;
+  missingInTelegram: number;
+  inSync: boolean;
+}
+
 export interface CorporateRobotStatus {
   enabled: boolean;
   autoPublish: boolean;
@@ -342,7 +352,7 @@ export interface CorporateRobotStatus {
   whatsappOutbox?: CorporateWhatsAppOutbox | null;
   exaConfigured: boolean;
   openosintConfigured: boolean;
-  opensanctionsConfigured: boolean;
+  screeningConfigured: boolean;
   screeningStats?: CorporateRobotScreeningStats;
   agents: CorporateRobotAgents;
   cronConfigured: boolean;
@@ -357,6 +367,8 @@ export interface CorporateRobotStatus {
   } | null;
   stats: CorporateRobotStats;
   outbox?: CorporateRobotOutbox;
+  /** Kesamaan hasil dua agen Publish: Telegram dan Prospek. */
+  publishParity?: CorporatePublishParity | null;
   jobs: CorporateRobotJob[];
   notes: string[];
 }
@@ -491,7 +503,7 @@ export function isLeadComplete(lead: CorporateLead): boolean {
 /**
  * Gate yang sama untuk tombol “Masuk Prospek”, baik dari Robot AI maupun
  * Corporate Engine. Mode manual hanya boleh melewati kelengkapan data biasa;
- * review OpenSanctions dan titik pusat wilayah tetap tidak boleh dilewati.
+ * review sanksi dan titik pusat wilayah tetap tidak boleh dilewati.
  */
 export function isCorporateLeadAddable(
   lead: CorporateLead,
@@ -561,31 +573,31 @@ export function screeningBadgeView(
 ): { label: string; tone: string } {
   const state = screeningState(lead);
   const reviewed = Boolean(String(lead.screeningReviewedAt || "").trim());
-  if (state === "clear") return { label: "OpenSanctions clear", tone: "clear" };
+  if (state === "clear") return { label: "Sanksi global clear", tone: "clear" };
   if (state === "review") {
     return reviewed
       ? { label: "Review dikonfirmasi", tone: "reviewed" }
-      : { label: "OpenSanctions review", tone: "review" };
+      : { label: "Sanksi global review", tone: "review" };
   }
   if (state === "error") {
     return reviewed
       ? { label: "Error · ditinjau", tone: "reviewed" }
       : {
           label: screeningQuotaIssue(lead)
-            ? "OpenSanctions kuota 402"
-            : "OpenSanctions error",
+            ? "Sanksi global kuota 402"
+            : "Sanksi global error",
           tone: "error",
         };
   }
   if (state === "disabled") {
     return reviewed
       ? { label: "Nonaktif · ditinjau", tone: "reviewed" }
-      : { label: "OpenSanctions belum aktif", tone: "disabled" };
+      : { label: "Sanksi global dimatikan", tone: "disabled" };
   }
   if (reviewed) return { label: "Belum diperiksa · ditinjau", tone: "reviewed" };
   return configured
     ? { label: "Screening belum diperiksa", tone: "pending" }
-    : { label: "OpenSanctions belum aktif", tone: "disabled" };
+    : { label: "Sanksi global dimatikan", tone: "disabled" };
 }
 
 /** Alasan penahanan yang sesuai status; dipakai dialog dan notifikasi. */
@@ -599,13 +611,13 @@ export function screeningHoldMessage(lead: {
   }
   if (state === "error") {
     return screeningQuotaIssue(lead)
-      ? "Pemeriksaan OpenSanctions gagal karena kuota/billing API (HTTP 402). Lead tetap diproses tetapi ditandai untuk ditinjau manusia; periksa kuota atau billing."
-      : "Pemeriksaan OpenSanctions gagal. Lead ditahan sampai pemeriksaan berhasil atau ditinjau manual.";
+      ? "Pemeriksaan sanksi gagal karena kuota/billing layanan lama (HTTP 402). Lead tetap diproses tetapi ditandai untuk ditinjau manusia; lead diperiksa ulang dengan daftar sanksi gratis."
+      : "Pemeriksaan sanksi gagal. Lead ditahan sampai pemeriksaan berhasil atau ditinjau manual.";
   }
   if (state === "disabled") {
-    return "OpenSanctions belum aktif, jadi belum ada hasil screening. Lead ditahan sampai layanan aktif atau ditinjau manual.";
+    return "Screening sanksi belum aktif (dimatikan), jadi belum ada hasil. Lead ditahan sampai pemeriksaan aktif atau ditinjau manual.";
   }
-  return "Screening OpenSanctions belum dijalankan. Lead ditahan sampai diperiksa atau ditinjau manual.";
+  return "Screening sanksi belum dijalankan. Lead ditahan sampai diperiksa atau ditinjau manual.";
 }
 
 /** Lead yang sudah memenuhi syarat Telegram boleh disinkronkan ke Prospek. */

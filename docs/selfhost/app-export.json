@@ -1,0 +1,165 @@
+{
+  "app": {
+    "name": "QuoteDesk ASNET",
+    "packageName": "quotedesk-asnet",
+    "version": "0.1.0",
+    "description": "Aplikasi prospek, penawaran, PO, BAST, Corporate Engine, dan Robot AI untuk ISP.",
+    "frontendLanguage": "TypeScript + React 19 + Vite 7",
+    "runtime": "Cloudflare Worker (ESM) + static assets (SPA)",
+    "source": {
+      "repository": "https://github.com/revaldoovaldoo/Aplikasi-prospek",
+      "branch": "main"
+    }
+  },
+  "build": {
+    "install": "npm ci",
+    "frontend": "npm run build",
+    "worker": "npm run build:worker",
+    "all": "npm run build:site",
+    "test": "npm test",
+    "outputs": {
+      "workerBundle": "deploy/worker.js",
+      "assetsDirectory": "dist"
+    }
+  },
+  "runtimeConfig": {
+    "workerEntry": "worker/index.js",
+    "bundledEntry": "deploy/worker.js",
+    "compatibilityDate": "2026-10-23",
+    "assets": {
+      "directory": "./dist",
+      "binding": "ASSETS",
+      "runWorkerFirst": true,
+      "notFoundHandling": "single-page-application"
+    }
+  },
+  "bindings": [
+    {
+      "type": "d1",
+      "name": "DB",
+      "purpose": "Semua data aplikasi: prospek, penawaran, berkas, Corporate Engine, antrean robot."
+    },
+    {
+      "type": "r2",
+      "name": "FILES",
+      "purpose": "Berkas PDF penawaran, PO, BAST, dan lampiran."
+    }
+  ],
+  "variables": {
+    "APP_ORIGIN": "Alamat publik aplikasi, tanpa garis miring di akhir. Dipakai untuk webhook Telegram dan OIDC.",
+    "FREEBUFF_ISSUER": "Penerbit token login. Isi https://freebuff.com/oidc bila memakai login Freebuff.",
+    "FREEBUFF_CLIENT_ID": "ID klien login. Ganti dengan milik Anda bila memakai login Freebuff sendiri.",
+    "GEMINI_MODEL": "Opsional. Bawaannya gemini-2.0-flash.",
+    "GROQ_MODEL": "Opsional. Bawaannya llama-3.3-70b-versatile.",
+    "SCREENING_THRESHOLD": "Opsional. Ambang skor nama sanksi, bawaan 0.88.",
+    "SCREENING_DISABLED": "Opsional. Isi 1 untuk mematikan screening sanksi sementara."
+  },
+  "secrets": [
+    { "name": "EXA_API_KEY", "required": false, "usedBy": "Finding Agent 2 dan tiga agen Klarifikasi" },
+    { "name": "GEMINI_API_KEY", "required": false, "usedBy": "AI Leader (cadangan gratis pertama)" },
+    { "name": "GROQ_API_KEY", "required": false, "usedBy": "AI Leader (cadangan gratis kedua)" },
+    { "name": "JENOVA_API_KEY", "required": false, "usedBy": "AI Leader (model utama, opsional)" },
+    { "name": "TELEGRAM_BOT_TOKEN", "required": false, "usedBy": "Publisher Agent 1" },
+    { "name": "TELEGRAM_CHAT_ID", "required": false, "usedBy": "Tujuan laporan Telegram bila tidak disimpan di panel" },
+    { "name": "ROBOT_CRON_SECRET", "required": false, "usedBy": "Pemicu cron robot lewat Bearer token" }
+  ],
+  "teams": {
+    "aiLeader": { "count": 1, "entry": "worker/leader.js" },
+    "finding": {
+      "count": 2,
+      "agents": ["Finding Agent 1 · Profil Entitas", "Finding Agent 2 · Sinyal Publik"],
+      "sharedTools": ["Website publik", "Exa Search", "Penilai Kebutuhan"],
+      "coordination": "Satu antrean job per entitas; nama+kota yang sama diparkir sebagai duplicate."
+    },
+    "clarification": {
+      "count": 4,
+      "agents": ["Scout", "Contact Finder", "Verifier", "Screening & Gate"],
+      "sharedTools": ["Exa Answer", "OpenOSINT (DNS/RDAP)", "OFAC SDN/ALT + UN Consolidated (bawaan, tanpa kunci)"]
+    },
+    "publish": {
+      "count": 2,
+      "agents": ["Publisher Agent 1 · Kurir Telegram", "Publisher Agent 2 · Penulis Prospek"],
+      "gate": "Sama untuk kedua agen: nama PIC, peran bukan resepsionis, nomor PIC terbukti, e-mail PIC bukan generik, koordinat entitas, screening tidak review.",
+      "telegramFormat": [
+        "Nama <entitas> : ...",
+        "Nama PIC : ...",
+        "Nomor PIC : ...",
+        "Alamat E-mail : ...",
+        "Alamat Website <entitas> : ...",
+        "Titik Koordinat : <Google Maps> — <alamat>",
+        "Status : Need to call"
+      ]
+    }
+  },
+  "database": {
+    "engine": "Cloudflare D1 (SQLite)",
+    "tables": [
+      "app_state",
+      "corporate_leads",
+      "corporate_city_refresh",
+      "corporate_email_lookup",
+      "corporate_meta",
+      "corporate_robot_jobs",
+      "corporate_telegram_outbox",
+      "corporate_whatsapp_outbox",
+      "corporate_robot_settings",
+      "corporate_robot_runs",
+      "whatsapp_contacts",
+      "whatsapp_messages",
+      "whatsapp_agent_conversations",
+      "whatsapp_agent_messages"
+    ],
+    "schemaCreation": "Dibuat otomatis oleh Worker (CREATE TABLE IF NOT EXISTS + ALTER bertahap) saat permintaan pertama.",
+    "notes": "Tidak ada perintah migrasi manual. Jangan hapus tabel; robot menambahkan kolom tanpa menghapus data."
+  },
+  "api": {
+    "auth": "Cookie/token dari penyedia OIDC (FREEBUFF_ISSUER) kecuali endpoint cron dan webhook.",
+    "routes": [
+      "/api/data",
+      "/api/files",
+      "/api/files/:id",
+      "/api/whatsapp/status",
+      "/api/whatsapp/send",
+      "/api/whatsapp/webhook",
+      "/api/telegram/webhook",
+      "/api/corporate",
+      "/api/corporate/refresh",
+      "/api/corporate/enrich",
+      "/api/corporate/lead",
+      "/api/corporate/coordinates/repair",
+      "/api/corporate/prospect/sync",
+      "/api/corporate/relabel",
+      "/api/corporate/screening/backfill",
+      "/api/corporate/robot",
+      "/api/corporate/robot/settings",
+      "/api/corporate/robot/run",
+      "/api/corporate/robot/candidates",
+      "/api/corporate/robot/screening/review",
+      "/api/corporate/robot/telegram/test",
+      "/api/corporate/robot/telegram/retry",
+      "/api/corporate/robot/telegram/detect",
+      "/api/corporate/robot/cron",
+      "/api/corporate/robot/cron-oidc",
+      "/api/corporate/robot/cron-health"
+    ]
+  },
+  "scheduler": {
+    "primary": "GitHub Actions .github/workflows/corporate-robot.yml memanggil /api/corporate/robot/cron-oidc (OIDC, tanpa secret tambahan).",
+    "fallback": "/api/corporate/robot/cron dengan header Authorization: Bearer $ROBOT_CRON_SECRET.",
+    "localDevOnly": "crons */15 * * * * di wrangler.local.jsonc hanya untuk dev lokal."
+  },
+  "externalServices": {
+    "required": ["Cloudflare Worker + D1 + R2"],
+    "freeOptional": [
+      "Exa (api key gratis)",
+      "Google AI Studio Gemini (gratis)",
+      "Groq (gratis)",
+      "Telegram Bot API (gratis)",
+      "OFAC SDN/ALT + UN Consolidated (gratis, tanpa kunci)",
+      "OpenStreetMap Overpass + Nominatim (gratis)"
+    ]
+  },
+  "selfHostGuide": "docs/selfhost/SELF-HOST.md",
+  "freeApiGuide": "docs/free-ai-apis.md",
+  "audit": "docs/robot-teams-audit.md"
+}

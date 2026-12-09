@@ -946,7 +946,7 @@ export function picEvidenceMatchesLead(lead = {}) {
   );
 }
 
-/** True bila error berasal dari kuota/billing OpenSanctions (HTTP 402). */
+/** True bila error berasal dari kuota/billing layanan screening lama (HTTP 402). */
 export function screeningQuotaFailure(lead = {}) {
   if (clean(lead.screeningStatus).toLowerCase() !== "error") return false;
   const evidence = (Array.isArray(lead.screeningEvidence) ? lead.screeningEvidence : [])
@@ -975,17 +975,17 @@ export function screeningHoldReason(lead = {}) {
     .join(" ")
     .toLowerCase();
   if (status === "review") {
-    return "OpenSanctions menemukan kandidat berisiko. Konfirmasi manual di Robot AI diperlukan sebelum Publish.";
+    return "Screening sanksi global menemukan kandidat berisiko. Konfirmasi manual di Robot AI diperlukan sebelum Publish.";
   }
   if (status === "error") {
     return /402|kuota|billing/.test(evidence)
-      ? "Pemeriksaan OpenSanctions gagal karena kuota/billing API (HTTP 402). Lead tetap diproses tetapi ditandai untuk ditinjau manusia; periksa kuota atau billing."
-      : "Pemeriksaan OpenSanctions gagal. Lead ditahan sampai pemeriksaan berhasil atau ditinjau manual di Robot AI.";
+      ? "Pemeriksaan sanksi gagal karena kuota/billing layanan lama (HTTP 402). Lead tetap diproses tetapi ditandai untuk ditinjau manusia; lead diperiksa ulang dengan daftar sanksi gratis."
+      : "Pemeriksaan sanksi gagal. Lead ditahan sampai pemeriksaan berhasil atau ditinjau manual di Robot AI.";
   }
   if (status === "disabled") {
-    return "OpenSanctions belum aktif, jadi belum ada hasil screening. Lead ditahan sampai layanan aktif atau ditinjau manual di Robot AI.";
+    return "Screening sanksi belum aktif (dimatikan), jadi belum ada hasil. Lead ditahan sampai pemeriksaan aktif atau ditinjau manual di Robot AI.";
   }
-  return "Screening OpenSanctions belum dijalankan. Lead ditahan sampai diperiksa atau ditinjau manual di Robot AI.";
+  return "Screening sanksi belum dijalankan. Lead ditahan sampai diperiksa atau ditinjau manual di Robot AI.";
 }
 
 /**

@@ -1061,6 +1061,91 @@ export async function askJenova(db, env, snapshot, text) {
   }
 }
 
+/**
+ * Cadangan gratis untuk AI Leader. Dipakai hanya bila JENOVA_API_KEY kosong
+ * atau gagal. Gemini (Google AI Studio) dan Groq sama-sama memberi kuota
+ * gratis tanpa kartu kredit. Keduanya menerima prompt yang sama dengan
+ * askJenova: snapshot aplikasi yang sudah diringkas, mode baca-saja.
+ */
+export async function askFreeLeader(env, snapshot, text) {
+  const gemini = clean(env?.GEMINI_API_KEY);
+  const groq = clean(env?.GROQ_API_KEY);
+  if (!gemini && !groq) return "";
+  const prompt = [
+    "Kamu adalah AI Leader untuk aplikasi Hallo Pane (prospek, penawaran, PO, BAST, robot Corporate Engine, dan antrean Telegram).",
+    "Jawab dalam bahasa Indonesia yang ringkas dan spesifik. Gunakan hanya DATA APLIKASI di bawah.",
+    "Ini mode baca-saja: jangan pernah menyatakan bahwa kamu sudah mengubah, menghapus, mengirim, atau menyimpan data.",
+    "Jangan mengarang nama perusahaan, nomor penawaran, nominal, atau status yang tidak ada di data. Jika data tidak cukup, katakan demikian.",
+    "",
+    "DATA APLIKASI:",
+    compactSnapshot(snapshot),
+    "",
+    `PERTANYAAN: ${clean(text)}`,
+  ].join("\n");
+
+  const post = async (url, headers, body) => {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const data = await response.json().catch(() => null);
+    return { response, data };
+  };
+
+  try {
+    if (gemini) {
+      const model = clean(env?.GEMINI_MODEL) || "gemini-2.0-flash";
+      const { response, data } = await post(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${gemini}`,
+        {},
+        { contents: [{ parts: [{ text: prompt }] }] },
+      );
+      const answer = clean(
+        data?.candidates?.[0]?.content?.parts?.map((part) => part?.text || "").join(" "),
+      );
+      if (response.ok && answer) return answer.slice(0, 3800);
+      console.error(
+        "ai_leader_gemini_error",
+        response.status,
+        clean(data?.error?.message) || "jawaban kosong",
+      );
+    }
+    if (groq) {
+      const { response, data } = await post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        { Authorization: `Bearer ${groq}` },
+        {
+          model: clean(env?.GROQ_MODEL) || "llama-3.3-70b-versatile",
+          messages: [{ role: "user", content: prompt }],
+          temperature: 0.2,
+        },
+      );
+      const answer = clean(data?.choices?.[0]?.message?.content);
+      if (response.ok && answer) return answer.slice(0, 3800);
+      console.error(
+        "ai_leader_groq_error",
+        response.status,
+        clean(data?.error?.message) || "jawaban kosong",
+      );
+    }
+  } catch (error) {
+    console.error(
+      "ai_leader_free_model_error",
+      error instanceof Error ? error.message : "unknown error",
+    );
+  }
+  return "";
+}
+
+/** Model AI Leader: Jenova lebih dulu, lalu Gemini/Groq gratis sebagai cadangan. */
+export async function askLeaderModel(db, env, snapshot, text) {
+  const paid = await askJenova(db, env, snapshot, text);
+  if (paid) return paid;
+  return askFreeLeader(env, snapshot, text);
+}
+
 export function isRetryRequest(text) {
   // Hanya perintah kirim ulang yang eksplisit boleh menulis. Menyebut
   // "pesan macet" dalam pertanyaan tidak boleh memicu aksi.
@@ -1162,7 +1247,7 @@ async function processUpdate(
   env,
   db,
   send = sendTelegram,
-  freeform = askJenova,
+  freeform = askLeaderModel,
 ) {
   const message = update?.message || update?.edited_message;
   const chatId = clean(String(message?.chat?.id || ""));
@@ -1312,7 +1397,7 @@ export async function handleTelegramLeaderWebhook(db, env, request, deps = {}) {
       env,
       db,
       deps.sendTelegram || sendTelegram,
-      deps.askJenova || askJenova,
+      deps.askJenova || askLeaderModel,
     );
   } catch (error) {
     // Telegram akan mengulang update jika endpoint membalas non-2xx. Cukup

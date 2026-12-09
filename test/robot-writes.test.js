@@ -40,22 +40,9 @@ test("antrean job dan outbox yang jatuh tempo terhitung", async () => {
   assert.equal(due.outbox, 2);
 });
 
-test("screening dihitung hanya bila OpenSanctions siap dan tidak cooldown", async () => {
-  const env = { OPENSANCTIONS_API_KEY: "test-key" };
-  const ready = await robotDueWorkCounts(fakeCountDb({ screening: 5 }), env);
+test("screening dihitung tanpa API key karena daftar sanksi gratis", async () => {
+  const ready = await robotDueWorkCounts(fakeCountDb({ screening: 5 }), {});
   assert.equal(ready.screening, 5);
-
-  const blocked = await robotDueWorkCounts(
-    fakeCountDb({
-      screening: 5,
-      cooldownUntil: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-    }),
-    env,
-  );
-  assert.equal(blocked.screening, 0);
-
-  const unconfigured = await robotDueWorkCounts(fakeCountDb({ screening: 5 }), {});
-  assert.equal(unconfigured.screening, 0);
 });
 
 test("gagal membaca antrean membuat robot tetap berjalan", async () => {

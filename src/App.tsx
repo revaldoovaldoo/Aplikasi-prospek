@@ -766,7 +766,7 @@ export default function App() {
     const current = dbRef.current;
     const existing = current ? findCompanyForLead(lead, current.companies) : null;
     // Gate yang sama juga berlaku untuk tombol manual di Corporate Engine.
-    // Review OpenSanctions yang belum dikonfirmasi dan titik pusat wilayah
+    // Review sanksi yang belum dikonfirmasi dan titik pusat wilayah
     // tidak boleh masuk Prospek lewat jalur mana pun.
     if (!isCorporateLeadAddable(lead, manual)) {
       return existing ? existing.id : null;

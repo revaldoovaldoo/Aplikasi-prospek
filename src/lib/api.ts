@@ -313,7 +313,7 @@ export async function reviewCorporateScreening(
       response.status,
       response.status === 401
         ? "Sesi berakhir."
-        : robotErrorMessage(body, "Review OpenSanctions belum berhasil."),
+        : robotErrorMessage(body, "Review sanksi global belum berhasil."),
     );
   }
   return {
@@ -324,7 +324,7 @@ export async function reviewCorporateScreening(
     message:
       typeof body?.message === "string"
         ? body.message
-        : "Review OpenSanctions diperbarui.",
+        : "Review sanksi global diperbarui.",
   };
 }
 

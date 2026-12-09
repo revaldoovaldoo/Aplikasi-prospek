@@ -2,11 +2,9 @@ name: Corporate Robot 24/7
 # Auth memakai GitHub OIDC; tidak membutuhkan repository secret.
 # Setiap lead divalidasi website, e-mail PIC, telepon PIC, dan koordinat sebelum publish.
 #
-# JEDA 23 Nov 2026: situs di-pause platform karena kuota baca D1 habis
-# (d1Reads 50.028.997/50.000.000, reset 2026-12-01). Trigger jadwal dan push
-# dimatikan agar tidak ada tick yang menembak endpoint saat situs masih 429.
-# Untuk mengaktifkan kembali setelah situs hidup: pulihkan blok `schedule`
-# (dan `push` bila perlu) di bawah, lalu push perubahan ini.
+# AKTIF KEMBALI 9 Des 2026: situs sudah melayani (HTTP 200) setelah kuota baca
+# D1 direset. Trigger jadwal dipulihkan. Kuota dibaca dijaga oleh cache memori
+# di robot, rekonsiliasi 30 menit, dan screening sanksi tanpa API key.
 #
 # Cron GitHub untuk repo ini terbukti hanya dipicu beberapa kali sehari, bukan
 # tiap 15 menit. Karena itu satu job sengaja dibuat berjalan lama (maksimal di
@@ -14,13 +12,13 @@ name: Corporate Robot 24/7
 # Finding, Klarifikasi, dan Publish tetap bekerja sepanjang hari.
 
 on:
-  # schedule:
-  #   - cron: "*/15 * * * *"
-  # push:
-  #   branches:
-  #     - main
-  #   paths:
-  #     - ".github/workflows/corporate-robot.yml"
+  schedule:
+    - cron: "*/15 * * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/corporate-robot.yml"
   workflow_dispatch:
 
 permissions:

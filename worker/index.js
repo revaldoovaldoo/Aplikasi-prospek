@@ -675,7 +675,7 @@ async function handleCorporateRobotScreeningReview(request, env, auth) {
       "corporate_robot_screening_review_error",
       error instanceof Error ? error.message : "unknown error",
     );
-    return json({ error: "Review OpenSanctions belum bisa disimpan." }, 502);
+    return json({ error: "Review sanksi global belum bisa disimpan." }, 502);
   }
 }
 

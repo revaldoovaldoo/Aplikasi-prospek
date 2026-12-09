@@ -53,7 +53,7 @@ function robotContactLabel(job: CorporateRobotJob): string {
     if (state === "error") return "Screening error";
     if (state === "disabled") return "Screening nonaktif";
     if (state === "unchecked") return "Screening belum diperiksa";
-    return "Review OpenSanctions";
+    return "Review sanksi";
   }
   if (job.contactStatus === "verified") return "Terverifikasi publik";
   if (job.contactStatus === "partial") return "Perlu dicek";
@@ -68,14 +68,14 @@ function errorMessage(error: unknown): string {
 function RobotJobRow({
   job,
   onOpenLead,
-  opensanctionsConfigured,
+  screeningConfigured,
 }: {
   job: CorporateRobotJob;
   onOpenLead: (lead: CorporateLead, evidence?: string[]) => void;
-  opensanctionsConfigured: boolean;
+  screeningConfigured: boolean;
 }) {
   const lead = job.lead;
-  const screening = screeningBadgeView(lead, opensanctionsConfigured);
+  const screening = screeningBadgeView(lead, screeningConfigured);
   return (
     <button
       type="button"
@@ -345,17 +345,6 @@ function RobotPanel({
         <div className="robot-stage">
           <span className="robot-stage-index">4</span>
           <div>
-            <strong>Publish · WhatsApp</strong>
-            <span>
-              Agen WhatsApp · {stats?.whatsappSent ?? 0} terkirim ·{" "}
-              {status?.whatsappOutbox?.pending ?? 0} antre.
-            </span>
-          </div>
-          <b>{stats?.whatsappSent ?? 0}</b>
-        </div>
-        <div className="robot-stage">
-          <span className="robot-stage-index">5</span>
-          <div>
             <strong>Publish · Prospek</strong>
             <span>
               Penulis Prospek · {stats?.published ?? 0} masuk ·{" "}
@@ -426,13 +415,13 @@ function RobotPanel({
         </span>
         <span
           className={`robot-chip ${
-            status?.opensanctionsConfigured ? "ok" : "warn"
+            status?.screeningConfigured ? "ok" : "warn"
           }`}
         >
-          <SearchIcon size={13} /> OpenSanctions{" "}
-          {status?.opensanctionsConfigured
+          <SearchIcon size={13} /> Sanksi global{" "}
+          {status?.screeningConfigured
             ? `aktif · ${status.screeningStats?.pendingReview ?? 0} review`
-            : "belum aktif"}
+            : "dimatikan"}
         </span>
         <span className={`robot-chip ${status?.telegramConfigured ? "ok" : "warn"}`}>
           <SparkIcon size={13} /> Telegram{" "}
@@ -448,7 +437,7 @@ function RobotPanel({
         <span className={`robot-chip ${status?.cronConfigured ? "ok" : "warn"}`}>
           Scheduler {status?.cronConfigured ? "siap" : "belum aktif"}
         </span>
-        {status?.opensanctionsConfigured && status.screeningStats ? (
+        {status?.screeningConfigured && status.screeningStats ? (
           <span className="robot-screening-summary">
             Screening: clear {status.screeningStats.clear} · review{" "}
             {status.screeningStats.review} · error {status.screeningStats.error} ·
@@ -624,7 +613,7 @@ function RobotPanel({
                     <RobotJobRow
                       key={job.lead.id}
                       job={job}
-                      opensanctionsConfigured={Boolean(status?.opensanctionsConfigured)}
+                      screeningConfigured={Boolean(status?.screeningConfigured)}
                       onOpenLead={onOpenLead}
                     />
                   ))}
@@ -635,21 +624,27 @@ function RobotPanel({
         </div>
       )}
 
+      {status?.publishParity && !status.publishParity.inSync ? (
+        <p className="robot-note">
+          Publish belum seimbang: {status.publishParity.missingInProspect} lead sudah
+          dikirim ke Telegram tetapi belum ada di Prospek, dan{" "}
+          {status.publishParity.missingInTelegram} record Prospek belum punya pesan
+          Telegram. Robot mengantrekan ulang lead yang lolos gate secara otomatis.
+        </p>
+      ) : null}
+
       <p className="robot-note">
-        Struktur 11 agen: 3 Finding memakai website publik gratis dan Exa Search;
-        5 Klarifikasi memakai Exa Scout, Contact Finder, Verifier, OpenOSINT pasif
-        untuk DNS/RDAP domain, serta OpenSanctions untuk screening sanksi/PEP nama
-        perusahaan/PIC; 3 Publish bekerja terpisah — Kurir Telegram mengirim pesan,
-        Agen WhatsApp menghubungi PIC, Penulis Prospek menulis daftar Prospek. Telegram hanya mewajibkan nama PIC dan
-        minimal satu nomor PIC valid; hingga dua nomor (kontak perusahaan dan nomor PIC)
-        ditampilkan pada baris Nomor PIC. E-mail atau website yang kosong memakai
-        placeholder. Koordinat selalu diisi dari titik entitas; bila belum ditemukan,
-        dipakai pusat wilayah lead. Lead baru masuk Prospek jika nama PIC,
-        nomor PIC, website resmi, e-mail PIC, dan koordinat cocok dengan sumber publik.
-        Telegram dikirim satu kali setelah Klarifikasi menerima lead, tanpa perlu membuka
-        aplikasi. Isinya selalu tujuh baris lengkap. Lead yang sudah masuk Prospek tidak
-        ditampilkan lagi di daftar ini. Robot tidak mengakses CCTV, kamera, akun sosial media
-        pribadi, atau area berlogin.
+        Struktur 8 agen: 2 Finding (Profil Entitas memakai website publik gratis,
+        Sinyal Publik memakai Exa Search) berbagi satu antrean, jadi satu entitas
+        tidak dicari dua kali; 4 Klarifikasi &amp; Validasi (Scout, Contact Finder,
+        Verifier, Screening &amp; Gate) saling memeriksa nama PIC, nomor PIC, e-mail
+        PIC, website, dan koordinat; 2 Publish bekerja dengan gate yang sama —
+        Kurir Telegram mengirim laporan tujuh baris berstatus Need to call, Penulis
+        Prospek menulis lead yang sama ke daftar Prospek. E-mail atau website yang
+        kosong memakai placeholder; koordinat selalu diisi dari titik entitas, bila
+        belum ditemukan dipakai pusat wilayah lead. Lead baru masuk Prospek jika nama
+        PIC, nomor PIC, e-mail PIC, dan koordinat cocok dengan sumber publik. Robot
+        tidak mengakses CCTV, kamera, akun sosial media pribadi, atau area berlogin.
       </p>
     </section>
   );

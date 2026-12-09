@@ -21,7 +21,7 @@ export interface Company {
   validationEvidence?: string[];
   validatedAt?: string;
   aiConfidence?: number;
-  /** Hasil screening OpenSanctions ikut disimpan agar record bisa diaudit ulang. */
+  /** Hasil screening sanksi ikut disimpan agar record bisa diaudit ulang. */
   screeningStatus?: string;
   screeningEvidence?: string[];
   screeningCheckedAt?: string;

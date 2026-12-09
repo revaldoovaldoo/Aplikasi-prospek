@@ -51,12 +51,12 @@ export default function CorporateLeadDialog({
   const screeningQuota = Boolean(lead && screeningQuotaIssue(lead));
   const screeningTitle =
     screeningStateValue === "review"
-      ? "OpenSanctions · Review"
+      ? "Sanksi global · Review"
       : screeningStateValue === "error"
-        ? "OpenSanctions · Error"
+        ? "Sanksi global · Error"
         : screeningStateValue === "disabled"
-          ? "OpenSanctions · Belum aktif"
-          : "OpenSanctions · Belum diperiksa";
+          ? "Sanksi global · Dimatikan"
+          : "Sanksi global · Belum diperiksa";
   const screeningActionLabel = screeningBusy
     ? "Menyimpan…"
     : screeningReviewed
@@ -94,7 +94,7 @@ export default function CorporateLeadDialog({
                 screeningPending
                   ? screeningHoldMessage(lead)
                   : screeningQuota
-                    ? "Status OpenSanctions ditandai error kuota 402; lead tetap boleh masuk Prospek dan perlu ditinjau manusia."
+                    ? "Status sanksi global ditandai error kuota 402 (data lama); lead tetap boleh masuk Prospek dan perlu ditinjau manusia."
                     : approximateCoordinate
                       ? "Koordinat masih perkiraan wilayah. Lead belum bisa masuk Prospek sampai koordinat entitas tervalidasi."
                       : "Masukkan perusahaan ini ke Prospek meskipun informasinya belum lengkap"
@@ -258,8 +258,9 @@ export default function CorporateLeadDialog({
               </p>
               {screeningQuota && !screeningReviewed ? (
                 <p>
-                  Periksa kuota atau billing API key OpenSanctions. Robot tidak
-                  mengulang request selama masa cooldown agar tidak membuang kuota.
+                  Data lama ini ditandai error kuota 402 dari layanan sebelumnya.
+                  Lead diperiksa ulang otomatis dengan daftar sanksi gratis
+                  (OFAC + UN), jadi tidak ada kuota yang perlu dibayar.
                 </p>
               ) : null}
               {lead.screeningEvidence?.length ? (

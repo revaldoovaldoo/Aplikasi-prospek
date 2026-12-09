@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  AGENT_BLUEPRINT,
   auditProspectTelegramHistory,
-  backfillCorporateScreening,
   auditTelegramProspects,
   buildTelegramMessage,
   findingSearchQueries,
@@ -824,12 +824,6 @@ test("publish Prospek menolak review OpenSanctions yang belum dikonfirmasi", asy
   assert.equal(result.added, false);
 });
 
-test("backfill screening tanpa key tidak menyentuh antrean", async () => {
-  const result = await backfillCorporateScreening(null as never, {} as never, 5);
-  assert.equal(result.skipped, true);
-  assert.equal(result.checked, 0);
-});
-
 test("sinkronisasi menghapus Prospek robot yang review screening-nya belum dikonfirmasi", () => {
   const data = {
     companies: [
@@ -1014,23 +1008,23 @@ test("error kuota 402 non-blocking tetapi tetap ditandai error", () => {
   assert.equal(screeningReviewRequired(lead as never), false);
   assert.equal(isLeadPublishable(lead as never), true);
   assert.equal(isCorporateLeadAddable(lead as never, true), true);
-  assert.equal(screeningBadgeView(lead as never).label, "OpenSanctions kuota 402");
+  assert.equal(screeningBadgeView(lead as never).label, "Sanksi global kuota 402");
   assert.equal(screeningBadgeView(lead as never).tone, "error");
 });
 
 test("badge screening membedakan review, error kuota, nonaktif, dan belum diperiksa", () => {
-  assert.equal(screeningBadgeView({ screeningStatus: "review" }).label, "OpenSanctions review");
-  assert.equal(screeningBadgeView({ screeningStatus: "error" }).label, "OpenSanctions error");
+  assert.equal(screeningBadgeView({ screeningStatus: "review" }).label, "Sanksi global review");
+  assert.equal(screeningBadgeView({ screeningStatus: "error" }).label, "Sanksi global error");
   assert.equal(
     screeningBadgeView({
       screeningStatus: "error",
       screeningEvidence: ["OpenSanctions: kuota/billing API habis (HTTP 402)."],
     }).label,
-    "OpenSanctions kuota 402",
+    "Sanksi global kuota 402",
   );
   assert.equal(
     screeningBadgeView({ screeningStatus: "disabled" }).label,
-    "OpenSanctions belum aktif",
+    "Sanksi global dimatikan",
   );
   assert.equal(
     screeningBadgeView({ screeningStatus: "" }).label,
@@ -1299,4 +1293,52 @@ test("lead dengan review OpenSanctions belum dikonfirmasi ditahan dari Prospek",
     isLeadPublishable({ ...lead, screeningStatus: "clear" } as never),
     true,
   );
+});
+
+test("Struktur tim Robot AI mengikuti bagan 2 / 4 / 2", () => {
+  assert.equal(AGENT_BLUEPRINT.finding.length, 2);
+  assert.equal(AGENT_BLUEPRINT.clarification.length, 4);
+  assert.equal(AGENT_BLUEPRINT.publish.length, 2);
+  assert.deepEqual(
+    AGENT_BLUEPRINT.publish.map((agent) => agent.id),
+    ["publish-telegram", "publish-prospect"],
+  );
+  const clarificationIds = AGENT_BLUEPRINT.clarification.map((agent) => agent.id);
+  assert.ok(clarificationIds.includes("clarification-screening"));
+  // OpenOSINT dan OpenSanctions kini tool di dalam agen Screening, bukan agen
+  // terpisah, supaya jumlah agen benar-benar empat.
+  assert.ok(!clarificationIds.includes("clarification-opensanctions"));
+  assert.ok(!clarificationIds.includes("clarification-openosint"));
+});
+
+test("Laporan Publisher Agent 1 berisi tujuh baris dan status Need to call", () => {
+  const message = buildTelegramMessage({
+    id: "lead-telegram-1",
+    name: "PT Contoh",
+    city: "Kota Bogor",
+    area: "Kec. Bogor Tengah",
+    category: "company",
+    contactName: "Budi Santoso",
+    contactRole: "IT Manager",
+    phone: "08123456789",
+    email: "budi@contoh.co.id",
+    website: "https://contoh.co.id",
+    latitude: -6.59,
+    longitude: 106.8,
+    coordinateAddress: "Jl. Contoh 1, Bogor",
+    coordinateSource: "OpenStreetMap node",
+    screeningStatus: "clear",
+    validationStatus: "verified",
+    validationEvidence: [
+      "Nomor PIC 08123456789 tercantum bersama PIC Budi Santoso pada https://contoh.co.id/kontak.",
+    ],
+  });
+  const lines = message.split("\n");
+  assert.equal(lines.length, 7);
+  assert.match(lines[0], /^Nama Perusahaan : PT Contoh$/);
+  assert.match(lines[1], /^Nama PIC : Budi Santoso \(IT Manager\)$/);
+  assert.match(lines[2], /^Nomor PIC : 0812/);
+  assert.match(lines[3], /^Alamat E-mail : budi@contoh\.co\.id$/);
+  assert.match(lines[5], /^Titik Koordinat : https:\/\/www\.google\.com\/maps\?q=/);
+  assert.equal(lines[6], "Status : Need to call");
 });
