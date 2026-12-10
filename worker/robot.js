@@ -425,7 +425,7 @@ async function writeMeta(db, key, value) {
 // dan setiap panggilan dulu memindai seluruh lead dan job. Kuota baca D1
 // bulanan pernah habis karena itu, jadi angka ringkasan disimpan sebentar.
 // Cache sengaja tidak menulis ke D1 agar snapshot pemilik tetap hanya SELECT.
-const ENSURE_JOBS_TTL_MS = 5 * 60 * 1000;
+const ENSURE_JOBS_TTL_MS = 60 * 60 * 1000;
 const STATS_CACHE_TTL_MS = 5 * 60 * 1000;
 const SCREENING_STATS_TTL_MS = 10 * 60 * 1000;
 const STATS_CACHE_KEY = "robot_stats_cache";
@@ -458,6 +458,25 @@ async function readCachedJson(db, key, ttlMs) {
 async function writeCachedJson(db, key, value) {
   if (!db || typeof db !== "object") return;
   cacheFor(db).set(key, { at: Date.now(), value });
+}
+
+/**
+ * Jadwal pemeliharaan lintas isolate. Cache memori dipakai dulu; bila kosong,
+ * satu baris meta dibaca. Ini menggantikan cache memori saja, karena binding D1
+ * dapat berbeda tiap request sehingga cache lama selalu meleset dan query
+ * pemeliharaan berat ikut berjalan di setiap tick.
+ */
+async function maintenanceDue(db, key, ttlMs) {
+  const memoryKey = `maintenance:${key}`;
+  if (await readCachedJson(db, memoryKey, ttlMs)) return false;
+  const last = await readMeta(db, key).catch(() => "");
+  if (last) {
+    const at = Date.parse(last);
+    if (Number.isFinite(at) && Date.now() - at < ttlMs) return false;
+  }
+  await writeMeta(db, key, nowIso()).catch(() => undefined);
+  await writeCachedJson(db, memoryKey, true);
+  return true;
 }
 
 /**
@@ -565,7 +584,9 @@ export async function updateRobotSettings(db, ownerId, input = {}) {
 
 async function ensureJobs(db) {
   const now = nowIso();
-  if (await readCachedJson(db, ENSURE_JOBS_MARKER_KEY, ENSURE_JOBS_TTL_MS)) {
+  // Pemeriksaan duplikat dan pembuatan job memindai banyak baris. Cukup sekali
+  // per jam; lead baru tetap mendapat job dari tick berikutnya.
+  if (!(await maintenanceDue(db, "robot_jobs_ensured_meta_at", ENSURE_JOBS_TTL_MS))) {
     return;
   }
   // Job yang lead-nya sudah tidak ada lagi tidak boleh ikut dihitung sebagai
@@ -616,30 +637,31 @@ async function ensureJobs(db) {
   // di Corporate Engine (dua elemen OSM, tambahan manual, atau kota berbeda
   // dengan nama sama), job kedua diparkir di stage 'duplicate' agar kedua agen
   // tidak mencari entitas yang sama dan Prospek tidak menerima dua record.
+  // Satu pemindaian dengan window function. Query lama membandingkan setiap
+  // job dengan semua job lain (kuadrat), yang membaca ratusan ribu baris sekali
+  // jalan dan menghabiskan kuota D1.
   await db
     .prepare(
       `UPDATE corporate_robot_jobs
        SET stage = 'duplicate', status = 'duplicate',
            last_error = 'Nama dan kota yang sama sudah diantrekan pada lead lain; digabung agar tidak dicari dua kali.',
            next_run_at = ?, updated_at = ?
-       WHERE stage = 'finding'
-         AND EXISTS (
-           SELECT 1
+       WHERE lead_id IN (
+         SELECT lead_id FROM (
+           SELECT j.lead_id,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY lower(trim(l.name)), lower(trim(l.city))
+                    ORDER BY j.created_at ASC, j.lead_id ASC
+                  ) AS rn
            FROM corporate_robot_jobs j
-           JOIN corporate_leads other ON other.id = j.lead_id
-           JOIN corporate_leads mine ON mine.id = corporate_robot_jobs.lead_id
-           WHERE j.lead_id <> corporate_robot_jobs.lead_id
-             AND j.stage <> 'duplicate'
-             AND lower(trim(other.name)) = lower(trim(mine.name))
-             AND lower(trim(other.city)) = lower(trim(mine.city))
-             AND (j.created_at < corporate_robot_jobs.created_at
-                  OR (j.created_at = corporate_robot_jobs.created_at
-                      AND j.lead_id < corporate_robot_jobs.lead_id))
-         )`,
+           JOIN corporate_leads l ON l.id = j.lead_id
+           WHERE j.stage IN ('finding', 'duplicate')
+         ) WHERE rn > 1
+       )
+         AND stage = 'finding'`,
     )
     .bind(now, now)
     .run();
-  await writeCachedJson(db, ENSURE_JOBS_MARKER_KEY, true);
 }
 
 /**
@@ -649,7 +671,7 @@ async function ensureJobs(db) {
  * tanpa menghabiskan kuota riset.
  */
 async function healPausedJobs(db) {
-  if (await readCachedJson(db, "robot_paused_heal_at", 60 * 60 * 1000)) {
+  if (!(await maintenanceDue(db, "robot_paused_heal_at", 60 * 60 * 1000))) {
     return { requeued: 0 };
   }
   const now = nowIso();
@@ -669,7 +691,6 @@ async function healPausedJobs(db) {
     .bind(now, now)
     .run()
     .catch(() => null);
-  await writeCachedJson(db, "robot_paused_heal_at", true);
   return { requeued: Number(result?.meta?.changes || 0) };
 }
 
@@ -1085,6 +1106,13 @@ const TELEGRAM_RETRY_MAX_MS = 6 * 60 * 60 * 1000;
 const TELEGRAM_SENDING_STALE_MS = 15 * 60 * 1000;
 const TELEGRAM_UNCERTAIN_REVIEW_MS = 60 * 60 * 1000;
 const TELEGRAM_REVIEW_BATCH_LIMIT = 10;
+// Alur publish tidak memakai riset berat, jadi beberapa lead bisa dikirim dalam
+// satu tick. Batas kecil menjaga subrequest Cloudflare (riset memakai kuota
+// terbesar) tetap di bawah 50.
+const PUBLISH_DRAIN_LIMIT = 3;
+// Laporan harian Publisher dikirim otomatis ke Telegram tanpa membuka aplikasi.
+const DAILY_REPORT_KEY = "telegram_daily_report_at";
+const DAILY_REPORT_INTERVAL_MS = 23 * 60 * 60 * 1000;
 
 function retryDelayMs(attempts) {
   const exponent = Math.max(0, Math.min(6, Number(attempts || 1) - 1));
@@ -1145,6 +1173,66 @@ export async function reconcileTelegramOutbox(db, now = Date.now()) {
     )
     .bind(nowAt, TELEGRAM_MAX_ATTEMPTS)
     .run();
+}
+
+/** Uji koneksi Telegram dari dalam Worker, tanpa mengirim pesan. */
+export async function probeTelegram(env = {}) {
+  const config = telegramConfig(env, null);
+  if (!config.token) {
+    return { ok: false, tokenSet: false, error: "TELEGRAM_BOT_TOKEN belum diatur." };
+  }
+  const started = Date.now();
+  try {
+    const response = await fetch(
+      `https://api.telegram.org/bot${config.token}/getMe`,
+      { signal: AbortSignal.timeout(15_000) },
+    );
+    const body = await response.json().catch(() => null);
+    return {
+      ok: Boolean(body?.ok),
+      tokenSet: true,
+      chatIdSet: Boolean(config.chatId),
+      status: response.status,
+      bot: clean(body?.result?.username),
+      error: clean(body?.description),
+      ms: Date.now() - started,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      tokenSet: true,
+      chatIdSet: Boolean(config.chatId),
+      error: error instanceof Error ? error.message : "Network error.",
+      name: error instanceof Error ? error.name : "",
+      ms: Date.now() - started,
+    };
+  }
+}
+
+/** Kirim satu pesan uji ke chat pemilik untuk membuktikan pengiriman bekerja. */
+export async function probeTelegramSend(db, env = {}) {
+  await ensureCorporateSchema(db);
+  await ensureRobotSchema(db);
+  let settings = await getSettings(db);
+  if (!settings) settings = await ensureCronOwner(db);
+  if (!settings) {
+    return { ok: false, error: "Pemilik robot belum ditentukan." };
+  }
+  const config = telegramConfig(env, settings);
+  if (!config.configured) {
+    return {
+      ok: false,
+      chatConfigured: false,
+      error: "Token bot atau chat ID belum diatur.",
+    };
+  }
+  const result = await sendTelegram(
+    env,
+    settings,
+    "Tes koneksi Robot AI: pesan ini dikirim otomatis tanpa membuka aplikasi.",
+    { parseMode: "plain" },
+  );
+  return { ...result, chatConfigured: true };
 }
 
 export async function readTelegramOutboxHealth(db) {
@@ -1209,6 +1297,11 @@ async function enqueueTelegramOutbox(db, leadId, messageType = TELEGRAM_MESSAGE_
 
 /** Melengkapi outbox untuk lead lama yang belum punya baris outbox. */
 async function seedTelegramOutbox(db) {
+  // Pesan baru sudah masuk outbox saat sendPublishTelegram. Penyisipan massal
+  // ini hanya untuk lead lama, jadi cukup tiap 30 menit.
+  if (!(await maintenanceDue(db, "telegram_seed_at", 30 * 60 * 1000))) {
+    return;
+  }
   const now = nowIso();
   await db
     .prepare(
@@ -1615,16 +1708,24 @@ export function buildTelegramMessage(lead) {
  * PIC dan nomor valid; baris yang masih lemah dibiarkan agar tidak dikirim.
  */
 async function requeueCorrectedTelegram(db, limit = TELEGRAM_REVIEW_BATCH_LIMIT) {
+  // Pesan `uncertain` dikarantina agar tidak terkirim dua kali saat koneksi
+  // putus. Bila satu jam sudah lewat dan pesan tetap tidak terkirim, pesan itu
+  // dicoba lagi otomatis supaya robot tidak menunggu klik manual.
+  const uncertainCutoff = new Date(
+    Date.now() - 60 * 60 * 1000,
+  ).toISOString();
   const rows = await db
     .prepare(
       `SELECT o.id AS outbox_id, l.*
        FROM corporate_telegram_outbox o
        JOIN corporate_leads l ON l.id = o.lead_id
        WHERE o.status = 'needs_review'
-         AND o.review_reason IN ('invalid', 'failed')
+         AND (o.review_reason IN ('invalid', 'failed')
+              OR (o.review_reason = 'uncertain' AND o.updated_at < ?))
        ORDER BY l.updated_at DESC, o.updated_at DESC
        LIMIT 100`,
     )
+    .bind(uncertainCutoff)
     .all();
   let requeued = 0;
   for (const row of rows.results ?? []) {
@@ -1638,13 +1739,220 @@ async function requeueCorrectedTelegram(db, limit = TELEGRAM_REVIEW_BATCH_LIMIT)
              next_attempt_at = '', last_attempt_at = '', review_reason = '',
              last_error = '', updated_at = ?
          WHERE id = ? AND status = 'needs_review'
-           AND review_reason IN ('invalid', 'failed')`,
+           AND (review_reason IN ('invalid', 'failed')
+                OR (review_reason = 'uncertain' AND updated_at < ?))`,
       )
-      .bind(now, row.outbox_id)
+      .bind(now, row.outbox_id, uncertainCutoff)
       .run();
     if (reset.meta?.changes) requeued += 1;
   }
   return requeued;
+}
+
+/**
+ * Menjalankan antrean Publish tanpa riset. Stage publish hanya memeriksa gate,
+ * menulis Prospek, dan mengirim Telegram, sehingga tidak perlu menunggu satu
+ * tick penuh untuk tiap lead. Job yang gagal gate tetap dikembalikan ke
+ * Klarifikasi oleh advanceJob seperti biasa.
+ */
+async function drainPublishQueue(db, env, settings, ownerId, limit, skipLeadIds = new Set()) {
+  const result = {
+    checked: 0,
+    found: 0,
+    published: 0,
+    prospectAdded: 0,
+    notified: 0,
+    jobs: [],
+  };
+  if (!(limit > 0)) return result;
+  const rows = await db
+    .prepare(
+      `${JOB_SELECT}
+       WHERE j.stage IN ('publish', 'publish_telegram', 'publish_prospect')
+         AND j.next_run_at <= ?
+       ORDER BY j.updated_at ASC
+       LIMIT ?`,
+    )
+    .bind(nowIso(), limit + skipLeadIds.size)
+    .all();
+  for (const row of rows.results ?? []) {
+    if (result.checked >= limit) break;
+    if (skipLeadIds.has(clean(row.lead_id))) continue;
+    result.checked += 1;
+    const job = await advanceJob(db, row, env, settings, ownerId);
+    result.found += job.found ? 1 : 0;
+    result.published += job.published;
+    result.prospectAdded += job.prospectAdded;
+    result.notified += job.notified;
+    if (job.job) result.jobs.push(job.job);
+  }
+  return result;
+}
+
+/**
+ * Pesan Telegram lama yang tertahan karena data lead belum lengkap dikirim
+ * kembali ke Klarifikasi untuk riset ulang. Satu lead paling sering sekali per
+ * 24 jam supaya robot tidak berputar pada lead yang memang tidak punya data.
+ * Baris outbox tanpa lead induk dilewati karena tidak ada yang bisa diriset.
+ */
+async function repairStuckTelegramLeads(db, limit = 2) {
+  const staleCutoff = new Date(
+    Date.now() - 24 * 60 * 60 * 1000,
+  ).toISOString();
+  const rows = await db
+    .prepare(
+      `SELECT o.lead_id FROM corporate_telegram_outbox o
+       JOIN corporate_leads l ON l.id = o.lead_id
+       JOIN corporate_robot_jobs j ON j.lead_id = o.lead_id
+       WHERE o.status = 'needs_review'
+         AND o.review_reason IN ('invalid', 'uncertain')
+         AND (o.last_attempt_at = '' OR o.last_attempt_at < ?)
+         AND j.stage IN ('done', 'publish', 'publish_telegram', 'publish_prospect', 'paused')
+       ORDER BY o.updated_at ASC
+       LIMIT ?`,
+    )
+    .bind(staleCutoff, limit)
+    .all();
+  let requeued = 0;
+  for (const row of rows.results ?? []) {
+    const leadId = clean(row.lead_id);
+    if (!leadId) continue;
+    const now = nowIso();
+    const reset = await db
+      .prepare(
+        `UPDATE corporate_robot_jobs
+         SET stage = 'clarification', status = 'needs_validation', attempts = 0,
+             next_run_at = ?, updated_at = ?,
+             last_error = 'Pesan Telegram lama belum lengkap; data lead diriset ulang.'
+         WHERE lead_id = ?`,
+      )
+      .bind(now, now, leadId)
+      .run();
+    if (!reset.meta?.changes) continue;
+    await db
+      .prepare(
+        "UPDATE corporate_telegram_outbox SET last_attempt_at = ?, updated_at = ? WHERE lead_id = ?",
+      )
+      .bind(now, now, leadId)
+      .run();
+    requeued += 1;
+  }
+  return { requeued };
+}
+
+function wibDateLabel(date) {
+  try {
+    return new Intl.DateTimeFormat("id-ID", {
+      timeZone: "Asia/Jakarta",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+/**
+ * Laporan harian Tim Publisher. Dikirim sekali per 24 jam ke chat Telegram yang
+ * sudah dipakai Kurir Telegram, jadi pemilik tidak perlu membuka aplikasi untuk
+ * melihat hasil kerja robot.
+ */
+export async function maybeSendDailyPublisherReport(db, env, settings) {
+  const config = telegramConfig(env, settings);
+  if (!config.configured) {
+    return { sent: false, reason: "Telegram belum dikonfigurasi." };
+  }
+  const last = await readMeta(db, DAILY_REPORT_KEY).catch(() => "");
+  if (last) {
+    const age = Date.now() - Date.parse(last);
+    if (Number.isFinite(age) && age >= 0 && age < DAILY_REPORT_INTERVAL_MS) {
+      return { sent: false, reason: "Laporan berikutnya belum jatuh tempo." };
+    }
+  }
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const [sentDay, sentTotal, publishDay, publishTotal, queues, outboxStates] =
+    await Promise.all([
+      db
+        .prepare(
+          "SELECT COUNT(*) AS total FROM corporate_telegram_outbox WHERE status = 'sent' AND sent_at >= ?",
+        )
+        .bind(cutoff)
+        .first(),
+      db
+        .prepare("SELECT COUNT(*) AS total FROM corporate_telegram_outbox WHERE status = 'sent'")
+        .first(),
+      db
+        .prepare(
+          "SELECT COUNT(*) AS total FROM corporate_robot_jobs WHERE published_at <> '' AND published_at >= ?",
+        )
+        .bind(cutoff)
+        .first(),
+      db
+        .prepare("SELECT COUNT(*) AS total FROM corporate_robot_jobs WHERE stage = 'done'")
+        .first(),
+      db
+        .prepare(
+          `SELECT
+             SUM(CASE WHEN stage IN ('publish', 'publish_telegram', 'publish_prospect') THEN 1 ELSE 0 END) AS publish,
+             SUM(CASE WHEN stage IN ('clarification', 'paused') THEN 1 ELSE 0 END) AS clarification,
+             SUM(CASE WHEN stage = 'finding' THEN 1 ELSE 0 END) AS finding
+           FROM corporate_robot_jobs`,
+        )
+        .first(),
+      db
+        .prepare(
+          "SELECT status, COUNT(*) AS total FROM corporate_telegram_outbox GROUP BY status",
+        )
+        .all(),
+    ]);
+  let pending = 0;
+  let needsReview = 0;
+  for (const row of outboxStates.results ?? []) {
+    if (row.status === "pending" || row.status === "failed") {
+      pending += Number(row.total || 0);
+    } else if (row.status === "needs_review") {
+      needsReview += Number(row.total || 0);
+    }
+  }
+  let robotProspects = 0;
+  if (settings?.owner_id) {
+    const state = await db
+      .prepare("SELECT payload FROM app_state WHERE user_id = ?")
+      .bind(settings.owner_id)
+      .first()
+      .catch(() => null);
+    try {
+      const data = JSON.parse(state?.payload || "null");
+      const list = Array.isArray(data?.companies) ? data.companies : [];
+      robotProspects = list.filter((item) => clean(item?.sourceLeadId)).length;
+    } catch {
+      robotProspects = 0;
+    }
+  }
+  const lines = [
+    "Laporan Harian Tim Publisher",
+    `Tanggal : ${wibDateLabel(new Date())} (WIB)`,
+    `Terkirim ke Telegram 24 jam : ${Number(sentDay?.total || 0)}`,
+    `Ditulis ke Prospek 24 jam : ${Number(publishDay?.total || 0)}`,
+    `Antrean Publish : ${Number(queues?.publish || 0)}`,
+    `Klarifikasi & Validasi : ${Number(queues?.clarification || 0)}`,
+    `Antrean Finding : ${Number(queues?.finding || 0)}`,
+    `Pesan menunggu kirim : ${pending}`,
+    `Pesan perlu ditinjau : ${needsReview}`,
+    `Total terkirim : ${Number(sentTotal?.total || 0)}`,
+    `Total Prospek robot : ${robotProspects}`,
+    `Total selesai publish : ${Number(publishTotal?.total || 0)}`,
+    "Robot berjalan otomatis 24 jam. Laporan berikutnya besok.",
+  ];
+  const sent = await sendTelegram(env, settings, lines.join("\n"), {
+    parseMode: "plain",
+  });
+  if (!sent.ok) {
+    return { sent: false, reason: sent.error || "Laporan belum terkirim." };
+  }
+  await writeMeta(db, DAILY_REPORT_KEY, nowIso()).catch(() => undefined);
+  return { sent: true, at: nowIso() };
 }
 
 async function notifyPending(db, env, settings, limit = 2) {
@@ -2920,6 +3228,38 @@ export async function markCronTick(db) {
   await writeMeta(db, "robot_last_cron_tick", nowIso());
 }
 
+/** Hitung syarat gate Publish yang belum terpenuhi, tanpa data pribadi. */
+function countGateBlockers(rows = []) {
+  const blockers = {
+    name: 0,
+    role: 0,
+    phone: 0,
+    mobile: 0,
+    email: 0,
+    phoneEvidence: 0,
+    coordinate: 0,
+    validationStatus: 0,
+    screening: 0,
+    total: rows.length,
+  };
+  for (const row of rows) {
+    const lead = rowToLead(row);
+    if (!sanitizePicName(lead.contactName)) blockers.name += 1;
+    if (!isPicRole(lead.contactRole)) blockers.role += 1;
+    if (!validPicPhone(lead.phone)) blockers.phone += 1;
+    if (!isMobilePhone(lead.phone)) blockers.mobile += 1;
+    if (!(picEmailReady(lead) || companyEmailReady(lead))) blockers.email += 1;
+    if (!hasBoundPicPhoneEvidence(lead) || !picEvidenceMatchesLead(lead)) {
+      blockers.phoneEvidence += 1;
+    }
+    if (!coordinateReadyForPublish(lead)) blockers.coordinate += 1;
+    if (clean(lead.validationStatus) !== "verified") {
+      blockers.validationStatus += 1;
+    }
+  }
+  return blockers;
+}
+
 /**
  * Ringkasan antrean untuk pemeriksaan cepat. Tidak memuat nama, nomor, atau
  * e-mail lead; hanya tahap, status, jumlah, dan teks alasan yang dipakai kode.
@@ -3008,36 +3348,91 @@ async function readRobotDiagnostics(db) {
     )
     .all()
     .catch(() => ({ results: [] }));
-  const blockers = {
-    name: 0,
-    role: 0,
-    phone: 0,
-    email: 0,
-    phoneEvidence: 0,
-    coordinate: 0,
-    validationStatus: 0,
-    screening: 0,
-  };
-  for (const row of gateRows.results ?? []) {
-    const lead = rowToLead(row);
-    if (!sanitizePicName(lead.contactName)) blockers.name += 1;
-    if (!isPicRole(lead.contactRole)) blockers.role += 1;
-    if (!validPicPhone(lead.phone)) blockers.phone += 1;
-    if (!picEmailReady(lead)) blockers.email += 1;
-    if (
-      !hasBoundPicPhoneEvidence(lead) ||
-      !picEvidenceMatchesLead(lead)
-    ) {
-      blockers.phoneEvidence += 1;
-    }
-    if (!coordinateReadyForPublish(lead)) blockers.coordinate += 1;
-    if (clean(lead.validationStatus) !== "verified") {
-      blockers.validationStatus += 1;
-    }
-  }
+  const blockers = countGateBlockers(gateRows.results ?? []);
+  // Syarat yang menahan antrean Publish. Angka ini menjelaskan mengapa lead
+  // yang tampak "siap" belum terkirim ke Telegram.
+  const publishGateRows = await db
+    .prepare(
+      `SELECT l.contact_name, l.contact_role, l.phone, l.email, l.website,
+              l.latitude, l.longitude, l.coordinate_source, l.validation_status,
+              l.validation_evidence, l.screening_status, l.screening_reviewed_at
+       FROM corporate_robot_jobs j
+       JOIN corporate_leads l ON l.id = j.lead_id
+       WHERE j.stage IN ('publish', 'publish_telegram', 'publish_prospect')
+       ORDER BY j.updated_at ASC
+       LIMIT 30`,
+    )
+    .all()
+    .catch(() => ({ results: [] }));
+  const publishBlockers = countGateBlockers(publishGateRows.results ?? []);
+  const outboxReasons = await db
+    .prepare(
+      `SELECT status, review_reason, COUNT(*) AS total
+       FROM corporate_telegram_outbox
+       GROUP BY status, review_reason
+       ORDER BY total DESC`,
+    )
+    .all()
+    .catch(() => ({ results: [] }));
+  // Pesan yang tertahan di outbox: apa yang kurang pada lead-nya? Angka ini
+  // menentukan apakah lead lama harus diriset ulang atau cukup dikirim ulang.
+  const stuckRows = await db
+    .prepare(
+      `SELECT l.contact_name, l.contact_role, l.phone, l.email, l.website,
+              l.latitude, l.longitude, l.coordinate_address, l.coordinate_source,
+              l.validation_status, l.validation_evidence, l.screening_status,
+              l.screening_reviewed_at, l.contact_url, l.contact_source
+       FROM corporate_telegram_outbox o
+       JOIN corporate_leads l ON l.id = o.lead_id
+       WHERE o.status = 'needs_review'
+       LIMIT 30`,
+    )
+    .all()
+    .catch((error) => {
+      console.error(
+        "robot_diagnostics_stuck_error",
+        error instanceof Error ? error.message : "unknown error",
+      );
+      return { results: [] };
+    });
+  const stuckBlockers = countGateBlockers(stuckRows.results ?? []);
+  // Baris outbox tanpa lead induk tidak dapat dikirim dan tidak akan pernah
+  // lolos gate. Angka ini memisahkannya dari pesan yang masih bisa diselamatkan.
+  const orphanRow = await db
+    .prepare(
+      `SELECT COUNT(*) AS total FROM corporate_telegram_outbox o
+       WHERE o.status = 'needs_review'
+         AND NOT EXISTS (SELECT 1 FROM corporate_leads l WHERE l.id = o.lead_id)`,
+    )
+    .first()
+    .catch(() => null);
+  const outboxOrphans = Number(orphanRow?.total || 0);
+  const outboxErrors = await db
+    .prepare(
+      `SELECT last_error, COUNT(*) AS total
+       FROM corporate_telegram_outbox
+       WHERE last_error <> ''
+       GROUP BY last_error
+       ORDER BY total DESC
+       LIMIT 5`,
+    )
+    .all()
+    .catch(() => ({ results: [] }));
   const diagnostics = {
     appState,
     blockers,
+    publishBlockers,
+    stuckBlockers,
+    outboxOrphans,
+    outboxReasons: (outboxReasons.results ?? []).map((row) => ({
+      status: clean(row.status),
+      reason: clean(row.review_reason),
+      total: Number(row.total || 0),
+    })),
+    outboxErrors: (outboxErrors.results ?? []).map((row) => ({
+      error: clean(row.last_error).slice(0, 160),
+      total: Number(row.total || 0),
+    })),
     readyLeads: {
       verified: Number(ready?.verified || 0),
       partial: Number(ready?.partial || 0),
@@ -3161,6 +3556,7 @@ export async function getCronHealth(db, options = {}) {
     ok: true,
     lastTick: await readMeta(db, "robot_last_cron_tick"),
     lastRun: await readMeta(db, "robot_last_run"),
+    dailyReportAt: await readMeta(db, DAILY_REPORT_KEY).catch(() => ""),
     lastRunStats: last
       ? {
           startedAt: last.started_at || "",
@@ -3389,7 +3785,11 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
       autoPublish: true,
     });
   }
-  await reconcileTelegramOutbox(db);
+  // Rekonsiliasi outbox menulis tiga UPDATE. Panel dipolling berkala, jadi
+  // cukup tiap lima menit; tick robot tetap merekonsiliasi setiap kali.
+  if (await maintenanceDue(db, "robot_outbox_reconcile_at", 5 * 60 * 1000)) {
+    await reconcileTelegramOutbox(db);
+  }
   const outbox = await readTelegramOutboxHealth(db);
   const whatsappOutbox = await readWhatsAppOutboxHealth(db).catch(() => null);
   const stats = await readStats(db);
@@ -3762,7 +4162,10 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       notified: 0,
       remaining: 0,
       updated: [],
-      status: await getRobotStatus(db, env, ownerId),
+      status:
+        options.withStatus === false
+          ? null
+          : await getRobotStatus(db, env, ownerId),
     };
   }
 
@@ -3780,7 +4183,10 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
         notified: 0,
         remaining: 0,
         updated: [],
-        status: await getRobotStatus(db, env, ownerId),
+        status:
+        options.withStatus === false
+          ? null
+          : await getRobotStatus(db, env, ownerId),
       };
     }
   }
@@ -3810,7 +4216,10 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
           whatsappSent: 0,
           remaining: 0,
           updated: [],
-          status: await getRobotStatus(db, env, ownerId),
+          status:
+        options.withStatus === false
+          ? null
+          : await getRobotStatus(db, env, ownerId),
         };
       }
       maintenanceOnly = true;
@@ -3858,13 +4267,19 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
     const pausedHeal = await healPausedJobs(db).catch(() => ({ requeued: 0 }));
     // Perbaiki titik pusat wilayah yang tersisa secara bertahap. Ini tidak
     // memakai panel AI dan tidak mengubah status validasi lead.
-    coordinateRepair = await repairCorporateCoordinates(db, 1).catch((error) => {
-      console.error(
-        "corporate_robot_coordinate_repair_error",
-        error instanceof Error ? error.message : "unknown error",
-      );
-      return null;
-    });
+    coordinateRepair = (await maintenanceDue(
+      db,
+      "robot_coordinate_repair_at",
+      60 * 60 * 1000,
+    ))
+      ? await repairCorporateCoordinates(db, 1).catch((error) => {
+          console.error(
+            "corporate_robot_coordinate_repair_error",
+            error instanceof Error ? error.message : "unknown error",
+          );
+          return null;
+        })
+      : null;
     prospectSync = await reconcileTelegramProspects(db, ownerId, { throttle: true }).catch((error) => {
       console.error(
         "corporate_robot_prospect_reconcile_error",
@@ -3875,13 +4290,19 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
     if (prospectSync && prospectSync.skipped) prospectSync = null;
     // Kembalikan record Prospek yang hilang karena aturan hapus lama di
     // browser. Beberapa record per tick supaya kuota tulis D1 tetap kecil.
-    prospectRestore = await restorePublishedProspects(db, ownerId, 3).catch((error) => {
-      console.error(
-        "corporate_robot_prospect_restore_error",
-        error instanceof Error ? error.message : "unknown error",
-      );
-      return null;
-    });
+    prospectRestore = (await maintenanceDue(
+      db,
+      "robot_restore_at",
+      60 * 60 * 1000,
+    ))
+      ? await restorePublishedProspects(db, ownerId, 3).catch((error) => {
+          console.error(
+            "corporate_robot_prospect_restore_error",
+            error instanceof Error ? error.message : "unknown error",
+          );
+          return null;
+        })
+      : null;
     const selectedLeadIds = (Array.isArray(options.leadIds) ? options.leadIds : [])
       .map((id) => clean(String(id || "")))
       .filter(Boolean)
@@ -3935,11 +4356,19 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       selectedLeadIds.length > 0
         ? `j.lead_id IN (${selectedLeadIds.map(() => "?").join(", ")})`
         : "j.next_run_at <= ?";
+    // Bila tidak ada lead yang dipilih, satu tick memakai kuota riset untuk
+    // Finding/Klarifikasi. Antrean Publish dijalankan terpisah sesudahnya,
+    // sehingga job publish yang gagal gate tidak lagi menghabiskan tick dan
+    // membuat riset kelaparan.
+    const stageClause =
+      selectedLeadIds.length > 0
+        ? "j.stage IN ('finding', 'clarification', 'publish', 'publish_telegram', 'publish_prospect')"
+        : "j.stage IN ('finding', 'clarification')";
     const rows = await db
       .prepare(
         `${JOB_SELECT}
          WHERE ${selectedClause}
-           AND j.stage IN ('finding', 'clarification', 'publish', 'publish_telegram', 'publish_prospect')
+           AND ${stageClause}
          ORDER BY
            CASE j.stage
              WHEN 'publish' THEN 0
@@ -3995,6 +4424,49 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
     );
     await Promise.all(workers);
 
+    if (selectedLeadIds.length === 0) {
+      const drain = await drainPublishQueue(
+        db,
+        env,
+        settings,
+        ownerId,
+        PUBLISH_DRAIN_LIMIT,
+        new Set((rows.results ?? []).map((row) => clean(row.lead_id))),
+      ).catch((error) => {
+        lastError =
+          error instanceof Error ? error.message : "Antrean Publish gagal diproses.";
+        console.error("corporate_robot_publish_drain_error", lastError);
+        return null;
+      });
+      if (drain) {
+        checked += drain.checked;
+        found += drain.found;
+        published += drain.published;
+        prospectAdded += drain.prospectAdded;
+        notified += drain.notified;
+        updated.push(...drain.jobs);
+      }
+    }
+
+    if (selectedLeadIds.length === 0) {
+      await repairStuckTelegramLeads(db, 2).catch((error) => {
+        console.error(
+          "corporate_robot_telegram_repair_error",
+          error instanceof Error ? error.message : "unknown error",
+        );
+      });
+    }
+
+    const dailyReport = await maybeSendDailyPublisherReport(db, env, settings).catch(
+      (error) => {
+        console.error(
+          "corporate_robot_daily_report_error",
+          error instanceof Error ? error.message : "unknown error",
+        );
+        return null;
+      },
+    );
+
     const pending = await notifyPending(
       db,
       env,
@@ -4005,15 +4477,19 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
 
     // Backfill screening berjalan setelah antrean utama selesai, sehingga
     // lead lama tidak memperlambat atau memblokir pekerjaan robot baru.
-    screeningBackfill = await backfillCorporateScreening(db, env, 2).catch(
-      (error) => {
-        console.error(
-          "corporate_robot_screening_backfill_error",
-          error instanceof Error ? error.message : "unknown error",
-        );
-        return null;
-      },
-    );
+    screeningBackfill = (await maintenanceDue(
+      db,
+      "robot_screening_backfill_at",
+      10 * 60 * 1000,
+    ))
+      ? await backfillCorporateScreening(db, env, 5).catch((error) => {
+          console.error(
+            "corporate_robot_screening_backfill_error",
+            error instanceof Error ? error.message : "unknown error",
+          );
+          return null;
+        })
+      : null;
 
     const finishedAt = nowIso();
     await db
@@ -4054,7 +4530,12 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       coordinateRepair,
       screeningBackfill,
       updated,
-      status: await getRobotStatus(db, env, ownerId),
+      // Tick cron tidak memakai status lengkap; membangunnya memindai beberapa
+      // tabel lagi setiap dua menit. Hanya panggilan dari panel yang perlu.
+      status:
+        options.withStatus === false
+          ? null
+          : await getRobotStatus(db, env, ownerId),
     };
   } finally {
     await writeMeta(db, "robot_running_at", "").catch(() => undefined);
@@ -4079,6 +4560,7 @@ export async function maybeRunCorporateRobot(db, env = {}) {
       ownerId: settings.owner_id,
       limit: 1,
       source: "heartbeat",
+      withStatus: false,
     });
   } catch (error) {
     console.error(

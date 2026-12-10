@@ -1,0 +1,31 @@
+# Konfigurasi untuk akun Cloudflare milik sendiri (gratis).
+# Isi database_id dan FREEBUFF_CLIENT_ID sebelum deploy.
+# Jalankan: npx wrangler deploy --config wrangler.selfhost.toml
+
+name = "quotedesk"
+main = "deploy/worker.js"
+compatibility_date = "2026-10-23"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = true
+not_found_handling = "single-page-application"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "quotedesk"
+database_id = "GANTI_DENGAN_DATABASE_ID"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "quotedesk-files"
+
+# Robot berjalan 24 jam tanpa aplikasi dibuka. Satu tick memproses satu lead.
+[triggers]
+crons = ["*/2 * * * *"]
+
+[vars]
+APP_ORIGIN = "https://prospek.domain-anda.com"
+FREEBUFF_ISSUER = "https://freebuff.com/oidc"
+FREEBUFF_CLIENT_ID = "GANTI_DENGAN_CLIENT_ID"

@@ -33,6 +33,8 @@ import {
   probeAnswer,
   probeExa,
   probeScreening,
+  probeTelegram,
+  probeTelegramSend,
   markCronTick,
   maybeRunCorporateRobot,
   retryStuckTelegram,
@@ -883,6 +885,12 @@ async function handleCorporateRobotCronHealth(request, env) {
     if (probeKind === "exa") {
       return json({ ok: true, probe: await probeExa(env) });
     }
+    if (probeKind === "telegram") {
+      return json({ ok: true, probe: await probeTelegram(env) });
+    }
+    if (probeKind === "telegram-send") {
+      return json({ ok: true, probe: await probeTelegramSend(env.DB, env) });
+    }
     if (probeKind === "1") {
       const probe = await probeScreening(env, {
         refresh: url.searchParams.get("refresh") === "1",
@@ -950,6 +958,7 @@ async function handleCorporateRobotCron(request, env) {
       limit: robotBatchLimit(body),
       force: true,
       source: "cron",
+      withStatus: false,
     });
     return json(result);
   } catch (error) {
@@ -993,6 +1002,7 @@ async function handleCorporateRobotCronOidc(request, env) {
       limit: robotBatchLimit(body),
       force: true,
       source: "github-oidc",
+      withStatus: false,
     });
     return json(result);
   } catch (error) {
@@ -1305,6 +1315,7 @@ export default {
         limit: 1,
         force: false,
         source: "cron",
+        withStatus: false,
       });
     } catch (error) {
       console.error(

@@ -691,9 +691,11 @@ export default function RobotPage({
 
   useEffect(() => {
     void loadRobot();
+    // Polling jarang: setiap panggilan membaca beberapa tabel D1, dan kuota
+    // baca gratis platform pernah habis karena panel terbuka lama.
     const timer = window.setInterval(() => {
       if (!document.hidden) void loadRobot();
-    }, 60_000);
+    }, 5 * 60_000);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
