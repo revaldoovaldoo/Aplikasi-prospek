@@ -13,7 +13,7 @@ name: Corporate Robot 24/7
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/15 * * * 1-6"
   push:
     branches:
       - main
@@ -42,7 +42,7 @@ jobs:
       - id: site
         name: Periksa apakah situs sedang melayani
         env:
-          SITE_URL: https://site-112732548e6d4039b0803f571aea6817.freebuff.page/
+          SITE_URL: https://ispmanagement.pane-asnet.workers.dev/
         run: |
           set -uo pipefail
           code=$(curl --silent --location --output /dev/null \
@@ -58,19 +58,19 @@ jobs:
       - name: Run Corporate Robot continuously
         if: steps.site.outputs.up == 'true'
         env:
-          ROBOT_URL: https://site-112732548e6d4039b0803f571aea6817.freebuff.page/api/corporate/robot/cron-oidc
+          ROBOT_URL: https://ispmanagement.pane-asnet.workers.dev/api/corporate/robot/cron-oidc
           # Setiap tick memproses satu lead. Dua lead per request membuat
           # subrequest Cloudflare habis, sehingga riset dan screening gagal;
           # satu lead per tick membuat setiap pemeriksaan benar-benar selesai.
           ROBOT_LIMIT: "1"
           # Jeda antar tick menjaga kuota tulis D1 dan CPU harian tetap aman.
-          TICK_PAUSE_SECONDS: "120"
+          TICK_PAUSE_SECONDS: "60"
           RUN_SECONDS: "20400"
         run: |
           set -uo pipefail
           deadline=$(( $(date +%s) + RUN_SECONDS ))
           tick=0
-          while [ "$(date +%s)" -lt "$deadline" ]; do
+          while [ "$(date +%s)" -lt "$deadline" ] && [ "$(date +%u)" != "7" ]; do
             tick=$(( tick + 1 ))
             OIDC_RESPONSE=$(curl --silent --show-error --fail \
               -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
