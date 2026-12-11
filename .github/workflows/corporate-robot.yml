@@ -2,23 +2,16 @@ name: Corporate Robot 24/7
 # Auth memakai GitHub OIDC; tidak membutuhkan repository secret.
 # Setiap lead divalidasi website, e-mail PIC, telepon PIC, dan koordinat sebelum publish.
 #
-# AKTIF KEMBALI 9 Des 2026: situs sudah melayani (HTTP 200) setelah kuota baca
-# D1 direset. Trigger jadwal dipulihkan. Kuota dibaca dijaga oleh cache memori
-# di robot, rekonsiliasi 30 menit, dan screening sanksi tanpa API key.
-#
-# Cron GitHub untuk repo ini terbukti hanya dipicu beberapa kali sehari, bukan
-# tiap 15 menit. Karena itu satu job sengaja dibuat berjalan lama (maksimal di
-# bawah batas 6 jam) dan memanggil robot berulang tiap beberapa menit, sehingga
-# Finding, Klarifikasi, dan Publish tetap bekerja sepanjang hari.
+# status: PENJADWAL CADANGAN (manual). Pemicu schedule dan push dihapus pada
+# 11 Des 2026 karena robot berjalan dobel bersama cron Cloudflare dan menghabiskan
+# kuota baca D1. Cron Cloudflare tiap menit kini cukup untuk Finding, Klarifikasi,
+# dan Publish sepanjang hari.
 
+# MATI 11 Des 2026: pemicu otomatis dimatikan agar robot tidak jalan dobel.
+# Cron Cloudflare di wrangler.selfhost.toml ("* * * * 1-6", tiap menit) sekarang
+# menjadi satu-satunya penjadwal robot. Workflow ini hanya bisa dijalankan manual
+# dari tab Actions bila cron Cloudflare perlu cadangan.
 on:
-  schedule:
-    - cron: "*/15 * * * 1-6"
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/corporate-robot.yml"
   workflow_dispatch:
 
 permissions:
