@@ -1733,6 +1733,13 @@ async function flushTelegramOutbox(db, env, settings, limit = 2, onlyId = "") {
   return { checked: (rows.results ?? []).length, sent, items };
 }
 
+/** Kunci nomor untuk membandingkan nomor PIC dengan nomor perusahaan. */
+function phoneKey(value) {
+  let digits = String(value || "").replace(/\D/g, "");
+  if (digits.startsWith("62")) digits = `0${digits.slice(2)}`;
+  return digits;
+}
+
 /** Nomor HP perusahaan (bukan nomor PIC) yang boleh dicantumkan bila PIC belum ada. */
 function companyMobilePhone(lead) {
   for (const value of [lead.entityPhone, lead.phone]) {
@@ -1745,14 +1752,19 @@ function companyMobilePhone(lead) {
 function contactReadyForPublish(lead) {
   // Syarat ketat: nama PIC nyata (bukan "Tidak ditemukan"), jabatan bukan
   // resepsionis/CS, koordinat entitas, dan nomor HP. Nomor PIC hanya sah bila
-  // terikat ke nama PIC pada satu halaman bukti. Bila nomor PIC tidak ada,
-  // nomor HP perusahaan boleh dicantumkan dan diberi label "HP perusahaan".
+  // terikat ke nama PIC pada satu halaman bukti DAN bukan nomor perusahaan.
+  // Bila nomor PIC tidak ada, nomor HP perusahaan boleh dicantumkan dengan
+  // label "HP perusahaan", tidak pernah sebagai nomor PIC.
   const rawRole = clean(lead.contactRole);
   const roleOk = !rawRole || (Boolean(sanitizePicRole(rawRole)) && isPicRole(rawRole));
   const nameOk = Boolean(sanitizePicName(lead.contactName)) && roleOk;
+  const picKey = phoneKey(lead.phone);
+  const entityKey = phoneKey(lead.entityPhone);
+  const sameAsCompany = Boolean(picKey && entityKey && picKey === entityKey);
   const picPhoneBound = Boolean(
     validPicPhone(lead.phone) &&
       isMobilePhone(lead.phone) &&
+      !sameAsCompany &&
       hasBoundPicPhoneEvidence(lead) &&
       picEvidenceMatchesLead(lead),
   );
@@ -1817,8 +1829,12 @@ export function buildTelegramMessage(lead) {
   const role = clean(lead.contactRole);
   // Nomor PIC adalah seluler yang bisa dihubungi langsung. Nomor entitas
   // (kantor/sekolah/hotel) ikut ditampilkan pada baris yang sama.
+  const picKey = phoneKey(lead.phone);
+  const entityKey = phoneKey(lead.entityPhone);
   const picBound = Boolean(
-    hasBoundPicPhoneEvidence(lead) && picEvidenceMatchesLead(lead),
+    hasBoundPicPhoneEvidence(lead) &&
+      picEvidenceMatchesLead(lead) &&
+      !(picKey && entityKey && picKey === entityKey),
   );
   const picNumber = picBound ? formatPicPhones(lead.phone, 2) : "";
   const entityNumber =

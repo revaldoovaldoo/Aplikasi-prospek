@@ -18,7 +18,29 @@ function clean(value) {
 }
 
 export function robotLlmConfigured(env = {}) {
-  return Boolean(clean(env?.GEMINI_API_KEY) || clean(env?.GROQ_API_KEY));
+  return Boolean(
+    clean(env?.GEMINI_API_KEY) ||
+      clean(env?.GROQ_API_KEY) ||
+      (env?.AI && typeof env.AI.run === "function"),
+  );
+}
+
+// Jeda singkat setelah HTTP 429 (kuota habis) agar robot tidak mengulang
+// panggilan yang pasti gagal dan tidak membuang subrequest/waktu tick.
+const LLM_COOLDOWN_MS = 15 * 60 * 1000;
+let geminiCooldownUntil = 0;
+let groqCooldownUntil = 0;
+let workersAiCooldownUntil = 0;
+
+/** True bila ada provider LLM yang terkonfigurasi dan tidak sedang dijeda. */
+export function robotLlmReady(env = {}) {
+  const gemini = clean(env?.GEMINI_API_KEY) && Date.now() >= geminiCooldownUntil;
+  const groq = clean(env?.GROQ_API_KEY) && Date.now() >= groqCooldownUntil;
+  const workersAi =
+    env?.AI &&
+    typeof env.AI.run === "function" &&
+    Date.now() >= workersAiCooldownUntil;
+  return Boolean(gemini || groq || workersAi);
 }
 
 export async function askRobotLLM(env = {}, options = {}) {
@@ -31,7 +53,7 @@ export async function askRobotLLM(env = {}, options = {}) {
   const prompt = [system, user].filter(Boolean).join("\n\n");
 
   const gemini = clean(env?.GEMINI_API_KEY);
-  if (gemini) {
+  if (gemini && Date.now() >= geminiCooldownUntil) {
     // Model lama bisa dihentikan Google (HTTP 404). Bila itu terjadi, coba model
     // pengganti yang saat ini dipakai Google, supaya agen AI tetap menjawab.
     const configured = clean(env?.GEMINI_MODEL);
@@ -76,6 +98,7 @@ export async function askRobotLLM(env = {}, options = {}) {
           response.status,
           clean(data?.error?.message) || "jawaban kosong",
         );
+        if (response.status === 429) geminiCooldownUntil = Date.now() + LLM_COOLDOWN_MS;
         if (response.status !== 404) break;
       } catch (error) {
         console.error(
@@ -88,7 +111,7 @@ export async function askRobotLLM(env = {}, options = {}) {
   }
 
   const groq = clean(env?.GROQ_API_KEY);
-  if (groq) {
+  if (groq && Date.now() >= groqCooldownUntil) {
     const model = clean(env?.GROQ_MODEL) || "llama-3.3-70b-versatile";
     try {
       const response = await fetch(
@@ -124,6 +147,7 @@ export async function askRobotLLM(env = {}, options = {}) {
         response.status,
         clean(data?.error?.message) || "jawaban kosong",
       );
+      if (response.status === 429) groqCooldownUntil = Date.now() + LLM_COOLDOWN_MS;
     } catch (error) {
       console.error(
         "robot_llm_groq_error",
@@ -132,13 +156,74 @@ export async function askRobotLLM(env = {}, options = {}) {
     }
   }
 
-  if (!gemini && !groq) {
+  // Cadangan gratis bawaan Cloudflare: Workers AI (10.000 neuron/hari, tanpa
+  // kunci). Aktif lewat binding AI saat kuota Gemini habis atau GROQ kosong.
+  const ai = env?.AI;
+  if (ai && typeof ai.run === "function" && Date.now() >= workersAiCooldownUntil) {
+    const configuredModel = clean(env?.WORKERS_AI_MODEL);
+    const models = [
+      ...new Set(
+        [
+          configuredModel,
+          "@cf/meta/llama-3.1-8b-instruct-fast",
+          "@cf/meta/llama-3.1-8b-instruct",
+          "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        ].filter(Boolean),
+      ),
+    ];
+    for (const model of models) {
+      try {
+        const data = await ai.run(model, {
+          messages: [
+            system ? { role: "system", content: system } : null,
+            { role: "user", content: user },
+          ].filter(Boolean),
+          max_tokens: maxTokens,
+          temperature,
+        });
+        const text = clean(
+          data?.response ||
+            data?.choices?.[0]?.message?.content ||
+            data?.result?.response,
+        );
+        if (text) {
+          return {
+            ok: true,
+            configured: true,
+            text: text.slice(0, 2000),
+            provider: `Cloudflare Workers AI ${model}`,
+            error: "",
+          };
+        }
+        console.error("robot_llm_workers_ai_empty", model);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "unknown error";
+        console.error("robot_llm_workers_ai_error", model, message);
+        if (/3036|429|quota|limit|capacity|neurons/i.test(message)) {
+          workersAiCooldownUntil = Date.now() + LLM_COOLDOWN_MS;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!robotLlmConfigured(env)) {
     return {
       ok: false,
       configured: false,
       text: "",
       provider: "",
-      error: "LLM belum dikonfigurasi (GEMINI_API_KEY/GROQ_API_KEY).",
+      error:
+        "LLM belum dikonfigurasi (GEMINI_API_KEY/GROQ_API_KEY/binding AI).",
+    };
+  }
+  if (!robotLlmReady(env)) {
+    return {
+      ok: false,
+      configured: true,
+      text: "",
+      provider: "",
+      error: "Kuota LLM sementara habis (HTTP 429). Dicoba lagi nanti.",
     };
   }
   return {

@@ -15,7 +15,7 @@
  * permintaan robot (HTTP 202), jadi tidak berguna.
  */
 
-import { askRobotLLM, robotLlmConfigured } from "./llm.js";
+import { askRobotLLM, robotLlmReady } from "./llm.js";
 import { isMobilePhone, selectPicPhones } from "./phone.js";
 
 const SERPER_URL = "https://google.serper.dev/search";
@@ -229,16 +229,17 @@ async function firecrawlRead(env, url) {
 }
 
 /** Baca satu halaman: fetch biasa dulu, Firecrawl bila gagal. */
-export async function readPageText(env, url) {
+export async function readPageText(env, url, options = {}) {
   const target = clean(url);
   if (!/^https?:\/\//i.test(target)) return { url: target, text: "", provider: "" };
   const cached = pageCache.get(target);
   if (cached && Date.now() - cached.at < PAGE_CACHE_TTL_MS) return cached.page;
   let page = { url: target, text: "", provider: "" };
+  const allowFirecrawl = options.allowFirecrawl !== false;
   try {
     const response = await fetch(target, {
       headers: { "User-Agent": USER_AGENT, Accept: "text/html,application/xhtml+xml" },
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.timeout(Number(options.timeoutMs) || 12_000),
       redirect: "follow",
     });
     if (response.ok) {
@@ -249,7 +250,7 @@ export async function readPageText(env, url) {
   } catch {
     /* lanjut ke Firecrawl */
   }
-  if (!page.text) {
+  if (!page.text && allowFirecrawl) {
     try {
       const text = await firecrawlRead(env, target);
       if (text) page = { url: target, text, provider: "Firecrawl" };
@@ -399,12 +400,12 @@ export async function deepContactLookup(env = {}, website = "", options = {}) {
   if (!/^https?:\/\//i.test(base)) {
     return { answer: null, citations: [], provider: "", error: "Website kosong." };
   }
-  if (!robotLlmConfigured(env)) {
+  if (!robotLlmReady(env)) {
     return {
       answer: null,
       citations: [],
       provider: "",
-      error: "LLM belum dikonfigurasi.",
+      error: "LLM belum siap (belum dikonfigurasi atau kuota sementara habis).",
     };
   }
   const maxPages = Math.max(
@@ -412,16 +413,21 @@ export async function deepContactLookup(env = {}, website = "", options = {}) {
     Math.min(DEEP_CONTACT_MAX_PAGES, Number(options.maxPages) || DEEP_CONTACT_MAX_PAGES),
   );
   const targets = [
-    { url: base, title: "Beranda" },
+    { url: base, title: "Beranda", allowFirecrawl: true },
     ...DEEP_CONTACT_PATHS.slice(0, Math.max(0, maxPages - 1)).map((path) => ({
       url: `${base}${path}`,
       title: "Halaman kontak",
+      // Halaman tebakan cukup fetch biasa; jangan tunggu Firecrawl bila 404.
+      allowFirecrawl: false,
     })),
   ];
   // Semua halaman dibaca bersamaan agar waktu tunggu tidak menumpuk.
   const loaded = await Promise.all(
     targets.map(async (target) => {
-      const page = await readPageText(env, target.url).catch(() => null);
+      const page = await readPageText(env, target.url, {
+        allowFirecrawl: target.allowFirecrawl,
+        timeoutMs: 9000,
+      }).catch(() => null);
       return { target, page };
     }),
   );
@@ -462,9 +468,10 @@ export async function deepContactLookup(env = {}, website = "", options = {}) {
     user: [
       `Entitas: ${clean(options.name) || "entitas"}${options.city ? `, ${clean(options.city)}` : ""}.`,
       "Tugas: temukan nama PIC (pimpinan/pengelola) dan nomor HP/WhatsApp PIC yang tercantum di halaman. " +
-        "Hanya pakai nomor yang tertulis dekat nama atau jabatan PIC. Bila tidak ada, ambil nomor HP perusahaan bila tertulis dan isi field phone. " +
-        "Jangan memakai nomor kantor/CS sebagai nomor PIC.",
-      'Schema JSON: {"personName":"","role":"","phone":"","email":"","sourceUrl":""}',
+        "Isi picPhone HANYA dengan nomor HP/WhatsApp yang tertulis dekat nama atau jabatan PIC. " +
+        "Nomor HP perusahaan, nomor kantor, atau nomor CS diisi ke companyPhone, bukan picPhone. " +
+        "Bila nomor PIC tidak ada, kosongkan picPhone.",
+      'Schema JSON: {"personName":"","role":"","picPhone":"","companyPhone":"","email":"","sourceUrl":""}',
       "Sumber halaman:",
       sourceText.slice(0, 7000),
     ].join("\n"),

@@ -754,7 +754,7 @@ test("pembacaan halaman kontak dalam maksimal 3 halaman per lead", async () => {
               content: {
                 parts: [
                   {
-                    text: '{"personName":"Budi Santoso","role":"IT Manager","phone":"081234567890","email":"","sourceUrl":""}',
+                    text: '{"personName":"Budi Santoso","role":"IT Manager","picPhone":"081234567890","companyPhone":"021555123","email":"","sourceUrl":""}',
                   },
                 ],
               },
@@ -779,6 +779,8 @@ test("pembacaan halaman kontak dalam maksimal 3 halaman per lead", async () => {
     assert.ok(requested.length <= 3, `jumlah halaman ${requested.length}`);
     assert.ok(result.citations.length <= 3);
     assert.equal(result.answer?.personName, "Budi Santoso");
+    assert.equal(result.answer?.picPhone, "081234567890");
+    assert.equal(result.answer?.companyPhone, "021555123");
   } finally {
     globalThis.fetch = originalFetch;
   }

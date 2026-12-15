@@ -195,6 +195,12 @@ function recoverSource(osmPlace, siniPlace) {
   return clean(siniPlace?.source) || clean(osmPlace?.source) || "";
 }
 
+function phoneKey(value) {
+  let digits = digitsOf(value);
+  if (digits.startsWith("62")) digits = `0${digits.slice(2)}`;
+  return digits;
+}
+
 function numberOrZero(value) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -1142,23 +1148,30 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   // dari panel AI atau nomor lama yang buktinya masih terikat ke nama PIC.
   // Nomor HP perusahaan (Maps/OSM/sini.id) disimpan terpisah sebagai
   // entityPhone, agar tidak pernah dikirim sebagai nomor PIC tanpa bukti.
-  const boundOldPhone =
-    hasBoundPicPhoneEvidence(lead) && picEvidenceMatchesLead(lead)
-      ? clean(lead.phone)
-      : "";
   const panelPhoneCandidate = clean(
-    [verifier.phone, contact.phone, deep.phone].filter(Boolean).join("; "),
-  );
-  const picCandidate = clean(
-    [panelPhoneCandidate, boundOldPhone].filter(Boolean).join("; "),
+    [verifier.phone, contact.phone, deep.picPhone].filter(Boolean).join("; "),
   );
   const companyPhone =
     clean(lead.entityPhone) ||
     placePhone ||
     selectEntityPhone(panelPhoneCandidate) ||
-    (!boundOldPhone && isMobilePhone(lead.phone) ? clean(lead.phone) : "") ||
+    clean(deep.companyPhone) ||
+    (!hasBoundPicPhoneEvidence(lead) && isMobilePhone(lead.phone)
+      ? clean(lead.phone)
+      : "") ||
     "";
   const entityPhone = companyPhone;
+  const companyKey = phoneKey(companyPhone);
+  const boundOldPhone =
+    hasBoundPicPhoneEvidence(lead) &&
+    picEvidenceMatchesLead(lead) &&
+    phoneKey(lead.phone) &&
+    phoneKey(lead.phone) !== companyKey
+      ? clean(lead.phone)
+      : "";
+  const picCandidate = clean(
+    [panelPhoneCandidate, boundOldPhone].filter(Boolean).join("; "),
+  );
   const mobilePhone = selectMobilePhone(picCandidate);
   const phone =
     mobilePhone || formatPicPhones(picCandidate, 1) || boundOldPhone || "";
@@ -1254,7 +1267,9 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   );
   // Nomor harus datang dari Contact Finder/Verifier (yang diminta mencari
   // nomor PIC), bukan hanya nomor kantor yang kebetulan ada di lead lama.
-  const phoneFromPanel = Boolean(clean(verifier.phone || contact.phone));
+  const phoneFromPanel = Boolean(
+    clean(verifier.phone) || clean(contact.phone) || clean(deep.picPhone),
+  );
   // Nomor harus muncul di halaman yang sama dengan nama PIC, bukan sekadar
   // nomor kantor/CS yang ada di website. LinkedIn boleh menjadi sumber nama,
   // tetapi nomor tetap harus terikat ke nama pada halaman resmi.
@@ -1272,6 +1287,8 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const phoneBoundToPerson = Boolean(boundPhoneCitation);
   const phoneVerified = Boolean(
     hasValidPhone(phone) &&
+      phoneKey(phone) &&
+      phoneKey(phone) !== companyKey &&
       phoneFromPanel &&
       (phoneOnSite || phoneInOfficialSource) &&
       phoneBoundToPerson,
@@ -1457,7 +1474,12 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   evidence.push(
     `Status validasi kontak PIC/koordinat: ${contactStatus}.`,
   );
-  if (deepContact?.answer && (clean(deepContact.answer.personName) || clean(deepContact.answer.phone))) {
+  if (
+    deepContact?.answer &&
+    (clean(deepContact.answer.personName) ||
+      clean(deepContact.answer.picPhone) ||
+      clean(deepContact.answer.companyPhone))
+  ) {
     evidence.push(
       `Halaman kontak dibaca dengan ${deepContact.provider}${deepContact.citations?.[0]?.url ? ` (${deepContact.citations[0].url})` : ""}.`,
     );

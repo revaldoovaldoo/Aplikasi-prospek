@@ -1256,6 +1256,24 @@ test("nomor HP perusahaan dicantumkan bila nomor PIC belum ditemukan", async () 
   assert.equal(result.added, true, result.reason);
 });
 
+test("nomor HP perusahaan tidak lolos sebagai nomor PIC walau ada bukti lama", async () => {
+  const lead = {
+    ...publishReadyLead,
+    phone: "081234567890",
+    entityPhone: "+62 812-3456-7890",
+    contactUrl: "https://contoh.co.id/kontak",
+  };
+  const message = buildTelegramMessage(lead as never);
+  assert.match(message, /Nomor PIC : Belum tersedia \/ HP perusahaan \+62 812-3456-7890/);
+  assert.doesNotMatch(message, /Nomor PIC : 081234567890/);
+  const result = await publishLeadToProspect(
+    emptyProspectDb(),
+    "owner-1",
+    lead as never,
+  );
+  assert.equal(result.added, true, result.reason);
+});
+
 test("nomor HP perusahaan tidak boleh dikirim sebagai nomor PIC", () => {
   const message = buildTelegramMessage({
     ...publishReadyLead,

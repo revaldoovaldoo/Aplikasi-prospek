@@ -26,6 +26,10 @@ id = "d1ce15f5fddd4c919b08ff016f292da9"
 # binding = "FILES"
 # bucket_name = "quotedesk-files"
 
+# LLM cadangan gratis (10.000 neuron/hari, tanpa kunci) saat kuota Gemini habis.
+[ai]
+binding = "AI"
+
 # Robot berjalan 24 jam tanpa aplikasi dibuka. Satu tick memproses satu lead.
 [triggers]
 crons = ["* * * * 1-6"]
