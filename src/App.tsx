@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import type {
   Company,
   Database,
-  PoPinCredential,
   Profile,
   QuoteRecord,
   StoredFile,
@@ -55,7 +54,7 @@ import CompanyDialog, { type CompanyDraft } from "./components/CompanyDialog";
 import QuotePicker from "./components/QuotePicker";
 import LoginScreen from "./components/LoginScreen";
 import ProfileDialog from "./components/ProfileDialog";
-import PoPinDialog, { type PoPinMode } from "./components/PoPinDialog";
+import PasswordUnlockDialog from "./components/PasswordUnlockDialog";
 import BastDialog, { type BastSaveInput } from "./components/BastDialog";
 import QuoteSendDialog, {
   type UploadedQuoteInfo,
@@ -145,6 +144,7 @@ function Sidebar({
   onOpenProfile,
   user,
   username,
+  profilePhoto,
   syncState,
   onRetrySave,
 }: {
@@ -157,6 +157,7 @@ function Sidebar({
   onOpenProfile: () => void;
   user: SessionUser;
   username: string;
+  profilePhoto?: string;
   syncState: SyncState;
   onRetrySave: () => void;
 }) {
@@ -175,7 +176,13 @@ function Sidebar({
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
-        <span className="brand-mark">{brandName.slice(0, 1).toUpperCase()}</span>
+        <span className="brand-mark">
+          {profilePhoto ? (
+            <img src={profilePhoto} alt="" />
+          ) : (
+            brandName.slice(0, 1).toUpperCase()
+          )}
+        </span>
         <div>
           <strong>Hallo {brandName}</strong>
           <span>Prospek &amp; penawaran</span>
@@ -219,11 +226,6 @@ function Sidebar({
 
       <div className="sidebar-spacer" />
 
-      <div className="sidebar-card">
-        <SparkIcon size={16} />
-        <strong>Penawaran dalam bentuk PDF</strong>
-        <p>Unggah PDF penawaran Anda; nomornya tercatat otomatis dari file.</p>
-      </div>
 
       <div className="sidebar-user">
         <button
@@ -294,7 +296,7 @@ export default function App() {
   const [signedBastTarget, setSignedBastTarget] = useState<QuoteRecord | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
   const [commissionUnlocked, setCommissionUnlocked] = useState(false);
-  const [pinDialog, setPinDialog] = useState<{ mode: PoPinMode } | null>(null);
+  const [unlockDialog, setUnlockDialog] = useState(false);
   const [summaryKind, setSummaryKind] = useState<DashboardSummaryKind | null>(null);
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const pinAfterRef = useRef<(() => void) | null>(null);
@@ -654,6 +656,9 @@ export default function App() {
 
   const savePo = (quote: QuoteRecord, input: PoUploadInput) => {
     const now = new Date().toISOString();
+    if (input.file && quote.poFile && quote.poFile.id !== input.file.id) {
+      pendingFileDeletesRef.current.add(quote.poFile.id);
+    }
     updateDb((previous) => ({
       ...previous,
       quotes: previous.quotes.map((item) =>
@@ -676,6 +681,9 @@ export default function App() {
 
   const saveBast = (quote: QuoteRecord, input: BastSaveInput) => {
     const now = new Date().toISOString();
+    if (quote.bastFile && quote.bastFile.id !== input.file.id) {
+      pendingFileDeletesRef.current.add(quote.bastFile.id);
+    }
     updateDb((previous) => ({
       ...previous,
       quotes: previous.quotes.map((item) =>
@@ -690,6 +698,9 @@ export default function App() {
 
   const saveSignedBast = (quote: QuoteRecord, file: StoredFile) => {
     const now = new Date().toISOString();
+    if (quote.bastSignedFile && quote.bastSignedFile.id !== file.id) {
+      pendingFileDeletesRef.current.add(quote.bastSignedFile.id);
+    }
     updateDb((previous) => ({
       ...previous,
       quotes: previous.quotes.map((item) =>
@@ -717,24 +728,14 @@ export default function App() {
     }));
   };
 
-  const savePoPin = (poPin: PoPinCredential) => {
-    updateDb((previous) => ({
-      ...previous,
-      profile: {
-        ...(previous.profile ?? { username: "", phone: "", email: "" }),
-        poPin,
-      },
-    }));
-  };
-
-  const closePoPin = () => {
+  const closeUnlock = () => {
     pinAfterRef.current = null;
-    setPinDialog(null);
+    setUnlockDialog(false);
   };
 
-  const finishPoPin = () => {
+  const finishUnlock = () => {
     setCommissionUnlocked(true);
-    setPinDialog(null);
+    setUnlockDialog(false);
     const after = pinAfterRef.current;
     pinAfterRef.current = null;
     after?.();
@@ -746,7 +747,7 @@ export default function App() {
       return;
     }
     pinAfterRef.current = after;
-    setPinDialog({ mode: db?.profile?.poPin ? "unlock" : "setup" });
+    setUnlockDialog(true);
   };
 
   const toggleCommission = () => {
@@ -755,11 +756,6 @@ export default function App() {
       return;
     }
     requestCommissionAccess(() => setCommissionUnlocked(true));
-  };
-
-  const openPoPin = (mode: "setup" | "change" | "forgot") => {
-    pinAfterRef.current = null;
-    setPinDialog({ mode });
   };
 
   const addCorporateLead = (lead: CorporateLead, manual = false): string | null => {
@@ -878,16 +874,37 @@ export default function App() {
   };
 
   const requestDeleteCompany = (company: Company) => {
-    const count =
-      db?.quotes.filter((quote) => quote.companyId === company.id && quote.quoteFile).length ?? 0;
+    const companyQuotes = db?.quotes.filter((quote) => quote.companyId === company.id) ?? [];
+    const count = companyQuotes.filter((quote) => quote.quoteFile).length;
+    const fileIds = new Set<string>();
+    for (const quote of companyQuotes) {
+      if (quote.quoteFile?.id) fileIds.add(quote.quoteFile.id);
+      for (const file of quote.quoteHistory ?? []) {
+        if (file?.id) fileIds.add(file.id);
+      }
+      if (quote.poFile?.id) fileIds.add(quote.poFile.id);
+      if (quote.bastFile?.id) fileIds.add(quote.bastFile.id);
+      if (quote.bastSignedFile?.id) fileIds.add(quote.bastSignedFile.id);
+    }
     setConfirmState({
       title: "Hapus perusahaan?",
       message: `${company.name}${count > 0 ? ` beserta ${count} penawarannya` : ""} akan dihapus permanen.`,
       action: () => {
+        for (const fileId of fileIds) {
+          pendingFileDeletesRef.current.add(fileId);
+        }
         updateDb((previous) => ({
           ...previous,
           companies: previous.companies.filter((item) => item.id !== company.id),
           quotes: previous.quotes.filter((quote) => quote.companyId !== company.id),
+          deletedProspects: [
+            ...(previous.deletedProspects ?? []),
+            {
+              leadId: company.sourceLeadId,
+              name: company.name,
+              deletedAt: new Date().toISOString(),
+            },
+          ],
         }));
         setDrawerId(null);
       },
@@ -970,6 +987,7 @@ export default function App() {
         onOpenProfile={() => setProfileOpen(true)}
         user={user}
         username={username}
+        profilePhoto={db.profile?.photo}
         syncState={syncState}
         onRetrySave={() => void flushSave()}
       />
@@ -1079,6 +1097,15 @@ export default function App() {
         onDelete={requestDeleteCompany}
         onDeleteQuoteFile={requestDeleteQuoteFile}
         onCreateQuote={(companyId) => setQuoteBuilderId(companyId)}
+        onMarkEmailSent={(company) => {
+          const today = new Date().toISOString().slice(0, 10);
+          updateDb((previous) => ({
+            ...previous,
+            companies: previous.companies.map((item) =>
+              item.id === company.id ? { ...item, emailSentAt: today } : item,
+            ),
+          }));
+        }}
       />
 
       <QuotePicker
@@ -1183,29 +1210,22 @@ export default function App() {
         profile={db.profile}
         quotes={db.quotes}
         companies={db.companies}
-        poPin={db.profile?.poPin}
         commissionUnlocked={commissionUnlocked}
         onClose={() => setProfileOpen(false)}
         onSave={saveProfile}
         onCommissionStart={saveCommissionStart}
         onUnlockCommission={requestCommissionAccess}
         onLockCommission={() => setCommissionUnlocked(false)}
-        onOpenPoPin={openPoPin}
         onOpenRobot={() => {
           setProfileOpen(false);
           navigate("robot");
         }}
       />
 
-      <PoPinDialog
-        open={Boolean(pinDialog)}
-        mode={pinDialog?.mode ?? "unlock"}
-        credential={db.profile?.poPin}
-        profileEmail={db.profile?.email ?? ""}
-        accountEmail={user.email ?? ""}
-        onClose={closePoPin}
-        onSave={savePoPin}
-        onUnlocked={finishPoPin}
+      <PasswordUnlockDialog
+        open={unlockDialog}
+        onClose={closeUnlock}
+        onUnlocked={finishUnlock}
       />
 
       <ConfirmDialog

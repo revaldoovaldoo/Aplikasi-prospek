@@ -28,7 +28,7 @@
     "APP_ORIGIN": "http://localhost:8787"
   },
   "triggers": {
-    "crons": ["*/15 * * * *"]
+    "crons": ["* * * * 1-6"]
   },
   "dev": {
     "port": 8787,

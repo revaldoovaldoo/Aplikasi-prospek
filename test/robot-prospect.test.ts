@@ -469,7 +469,7 @@ test("Penulis Prospek mempertahankan field lama saat data baru kosong", async ()
   assert.equal(data.companies[0].website, "https://hotel.example.com");
 });
 
-test("Penulis Prospek menolak lead tanpa e-mail", async () => {
+test("Penulis Prospek menerima lead tanpa e-mail", async () => {
   const db = fakeStateDb({
     companies: [],
     quotes: [],
@@ -481,9 +481,9 @@ test("Penulis Prospek menolak lead tanpa e-mail", async () => {
     validationStatus: "partial",
     email: "",
   });
-  assert.equal(result.added, false);
-  assert.match(result.reason, /valid|e-mail|identitas/i);
-  assert.equal(db.state.updated, false);
+  // E-mail tidak lagi menahan terbit; nomor PIC dan koordinat tetap wajib.
+  assert.equal(result.added, true, result.reason);
+  assert.equal(db.state.updated, true);
 });
 
 test("Penulis Prospek menolak lead tanpa nama atau nomor PIC", async () => {
@@ -685,7 +685,8 @@ test("Penulisan Prospek mengosongkan ringkasan audit agar panel tidak tertinggal
 
 test("Rekonsiliasi tidak menarik kembali lead yang belum lolos gate Publish", async () => {
   const rows = [
-    { lead_id: "partial", name: "Hotel F", contact_name: "Fani", contact_role: "Kepala Sekolah", phone: "081234567894", email: "", validation_status: "partial", validation_evidence: JSON.stringify(["Nomor PIC 081234567894 tercantum bersama PIC Fani pada https://hotelf.co.id/kontak."]), screening_status: "clear", job_stage: "clarification", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
+    // Nomor kantor (bukan HP) tetap menahan lead di Klarifikasi.
+    { lead_id: "partial", name: "Hotel F", contact_name: "Fani", contact_role: "Kepala Sekolah", phone: "0211234567", email: "", validation_status: "partial", validation_evidence: JSON.stringify(["Nomor PIC 0211234567 tercantum bersama PIC Fani pada https://hotelf.co.id/kontak."]), screening_status: "clear", job_stage: "clarification", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
   ];
   const db = fakeAuditDb([], rows);
   const result = await reconcileTelegramProspects(db, "owner-1");
@@ -1187,14 +1188,23 @@ test("status partial tidak menahan lead yang bukti identitasnya lengkap", async 
   assert.equal(result.added, true, result.reason);
 });
 
-test("e-mail perusahaan diterima, e-mail kosong tetap ditolak", async () => {
-  await expectPublishBlocked("e-mail kosong", { ...publishReadyLead, email: "" });
-  const result = await publishLeadToProspect(
+test("e-mail perusahaan diterima, e-mail kosong memakai placeholder", async () => {
+  const company = await publishLeadToProspect(
     emptyProspectDb(),
     "owner-1",
     { ...publishReadyLead, email: "info@contoh.co.id" } as never,
   );
-  assert.equal(result.added, true, result.reason);
+  assert.equal(company.added, true, company.reason);
+  const empty = await publishLeadToProspect(
+    emptyProspectDb(),
+    "owner-1",
+    { ...publishReadyLead, email: "" } as never,
+  );
+  assert.equal(empty.added, true, empty.reason);
+  assert.match(
+    buildTelegramMessage({ ...publishReadyLead, email: "" } as never),
+    /Alamat E-mail : Belum tersedia/,
+  );
 });
 
 test("publish menolak lead verified dengan nomor PIC kosong atau tidak valid", async () => {
@@ -1216,6 +1226,48 @@ test("publish menolak lead verified dengan nama PIC kosong atau placeholder", as
     ...publishReadyLead,
     contactName: "Resepsionis",
   });
+  await expectPublishBlocked("nama tidak ditemukan", {
+    ...publishReadyLead,
+    contactName: "Tidak ditemukan",
+  });
+  await expectPublishBlocked("nama tidak ditemukan panjang", {
+    ...publishReadyLead,
+    contactName: "Tidak ditemukan nama individu spesifik",
+  });
+});
+
+test("nomor HP perusahaan dicantumkan bila nomor PIC belum ditemukan", async () => {
+  const lead = {
+    ...publishReadyLead,
+    phone: "",
+    entityPhone: "08118080204",
+    contactUrl: "https://contoh.co.id/kontak",
+    validationEvidence: [
+      "Nomor PIC tidak terbukti terikat ke nama PIC pada satu halaman resmi; nomor kantor/CS tidak dipakai.",
+    ],
+  };
+  const message = buildTelegramMessage(lead as never);
+  assert.match(message, /Nomor PIC : Belum tersedia \/ HP perusahaan 08118080204/);
+  const result = await publishLeadToProspect(
+    emptyProspectDb(),
+    "owner-1",
+    lead as never,
+  );
+  assert.equal(result.added, true, result.reason);
+});
+
+test("nomor HP perusahaan tidak boleh dikirim sebagai nomor PIC", () => {
+  const message = buildTelegramMessage({
+    ...publishReadyLead,
+    phone: "08118080204",
+    entityPhone: "08118080204",
+    contactUrl: "https://contoh.co.id/kontak",
+    validationEvidence: [
+      "Nomor PIC tidak terbukti terikat ke nama PIC pada satu halaman resmi; nomor kantor/CS tidak dipakai.",
+    ],
+  } as never);
+  assert.match(message, /Nomor PIC : Belum tersedia \/ HP perusahaan 08118080204/);
+  assert.doesNotMatch(message, /Nomor PIC : 08118080204/);
 });
 
 test("publish menolak bukti satu halaman yang menyebut orang lain", async () => {

@@ -23,19 +23,31 @@ import {
   enrichCorporateLead,
   ensureCorporateSchema,
   exaAnswer,
+  hasBoundPicPhoneEvidence,
   isRegionCoordinateSource,
   isRoadCoordinate,
   osmElementCenter,
+  picEvidenceMatchesLead,
   readPublicText,
   regionCoordinate,
   rowToLead,
   sanitizePicName,
+  sanitizePicRole,
   screeningFieldsForResearch,
 } from "./corporate.js";
 import { collectOpenOsintEvidence } from "./openosint.js";
+import {
+  deepContactLookup,
+  freeSearchConfigured,
+  googleMapsPlaceLookup,
+  osmPlaceLookup,
+  siniIdLookup,
+} from "./freeSources.js";
+import { askRobotLLM, robotLlmConfigured } from "./llm.js";
 import { screenLeadSanctions } from "./screening.js";
 import {
   formatPicPhones,
+  isMobilePhone,
   selectEntityPhone,
   selectMobilePhone,
   selectPicPhones,
@@ -176,6 +188,11 @@ const VERIFIER_SCHEMA = {
 
 function clean(value) {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+function recoverSource(osmPlace, siniPlace) {
+  if (clean(osmPlace?.phone)) return clean(osmPlace.source) || "OpenStreetMap";
+  return clean(siniPlace?.source) || clean(osmPlace?.source) || "";
 }
 
 function numberOrZero(value) {
@@ -334,12 +351,111 @@ async function hasMxRecord(domain) {
   }
 }
 
+const FREE_SEARCH_DAY_KEY = "free_search_day";
+// 240 pencarian/hari = 80 lead x 3 pencarian. Aman di bawah kuota Serper.
+const FREE_SEARCH_DAILY_CAP = 240;
+
+async function takeFreeSearchQuota(db, cost = 1) {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const raw = await readMeta(db, FREE_SEARCH_DAY_KEY);
+    let used = 0;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed?.day === today) used = Number(parsed.used) || 0;
+      } catch {
+        used = 0;
+      }
+    }
+    if (used + cost > FREE_SEARCH_DAILY_CAP) return false;
+    await writeMeta(db, FREE_SEARCH_DAY_KEY, JSON.stringify({ day: today, used: used + cost }));
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 async function readMeta(db, key) {
   const row = await db
     .prepare("SELECT value FROM corporate_meta WHERE key = ?")
     .bind(key)
     .first();
   return row?.value || "";
+}
+
+/** Pemakaian kuota pencarian gratis hari ini, untuk ditampilkan di panel. */
+export async function getFreeSearchUsage(db) {
+  const today = new Date().toISOString().slice(0, 10);
+  let used = 0;
+  try {
+    const raw = await readMeta(db, FREE_SEARCH_DAY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.day === today) used = Math.max(0, Number(parsed.used) || 0);
+    }
+  } catch {
+    used = 0;
+  }
+  return {
+    day: today,
+    used,
+    cap: FREE_SEARCH_DAILY_CAP,
+    remaining: Math.max(0, FREE_SEARCH_DAILY_CAP - used),
+  };
+}
+
+// Kuota Exa gratis (kredit awal) dijaga agar tidak habis dalam satu malam.
+// Sebelumnya setiap lead memakai 3 pencarian Exa, jadi kredit habis dalam
+// hitungan jam lalu robot berhenti mendapat PIC. Sekarang Exa hanya dipakai
+// bila sumber gratis belum menemukan PIC, dan dibatasi per hari.
+const EXA_SEARCH_DAY_KEY = "exa_search_day";
+const EXA_SEARCH_DAILY_CAP = 40;
+
+async function takeExaSearchQuota(db, cost = 1) {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const raw = await readMeta(db, EXA_SEARCH_DAY_KEY);
+    let used = 0;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed?.day === today) used = Number(parsed.used) || 0;
+      } catch {
+        used = 0;
+      }
+    }
+    if (used + cost > EXA_SEARCH_DAILY_CAP) return false;
+    await writeMeta(
+      db,
+      EXA_SEARCH_DAY_KEY,
+      JSON.stringify({ day: today, used: used + cost }),
+    );
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+/** Pemakaian jatah Exa hari ini, untuk chip di halaman Robot. */
+export async function getExaSearchUsage(db) {
+  const today = new Date().toISOString().slice(0, 10);
+  let used = 0;
+  try {
+    const raw = await readMeta(db, EXA_SEARCH_DAY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.day === today) used = Math.max(0, Number(parsed.used) || 0);
+    }
+  } catch {
+    used = 0;
+  }
+  return {
+    day: today,
+    used,
+    cap: EXA_SEARCH_DAILY_CAP,
+    remaining: Math.max(0, EXA_SEARCH_DAILY_CAP - used),
+  };
 }
 
 async function writeMeta(db, key, value) {
@@ -667,11 +783,13 @@ export async function repairCorporateCoordinates(db, limit = 20) {
 }
 
 function categoryLabel(category) {
-  return category === "hotel"
-    ? "hotel"
-    : category === "school"
-      ? "sekolah"
-      : "perusahaan";
+  if (category === "hotel") return "hotel";
+  if (category === "school") return "sekolah";
+  if (category === "cafe") return "kafe";
+  if (category === "university") return "universitas";
+  if (category === "travel") return "travel/biro wisata";
+  if (category === "tourism") return "tempat wisata";
+  return "perusahaan";
 }
 
 function panelPrompt(lead) {
@@ -709,22 +827,36 @@ function citationForPerson(results, name) {
   return null;
 }
 
-async function runPanel(lead, env) {
+async function runPanel(lead, env, options = {}) {
+  const freeFirst = Boolean(options.freeFirst);
   const prompt = panelPrompt(lead);
   const decisionRoles =
     lead.category === "hotel"
       ? "IT Manager, Network Engineer, Chief Engineer, General Manager, atau pemilik/pengelola hotel"
       : lead.category === "school"
         ? "Kepala Sekolah, Wakil Kepala Sekolah, Kepala IT, Operator/Teknisi Jaringan, atau Kepala Laboratorium Komputer"
-        : "IT Manager, Kepala IT, Network Engineer, IT Support, General Manager, atau pemilik/pengelola perusahaan";
+        : lead.category === "university"
+          ? "Kepala UPT TIK, Kepala IT, Wakil Rektor, atau pengelola jaringan kampus"
+          : lead.category === "cafe"
+            ? "Owner, Manager, atau pengelola kafe/coffee shop"
+            : lead.category === "travel"
+              ? "Manager, Owner, atau pengelola travel/biro wisata"
+              : lead.category === "tourism"
+                ? "Manager, pengelola, atau IT tempat wisata/per-istirahatan"
+                : "IT Manager, Kepala IT, Network Engineer, IT Support, General Manager, atau pemilik/pengelola perusahaan";
   const profilePromise = exaAnswer(env, {
     model: "exa-pro",
+    task: "Ambil nama resmi, website resmi, alamat lengkap, kota, dan koordinat entitas.",
+    searchQuery: [clean(lead.name), clean(lead.area), clean(lead.city), "website resmi alamat"].filter(Boolean).join(" "),
     query: `Cari profil resmi ${prompt}. Temukan website resmi, alamat lengkap, kota, dan koordinat lokasi. Prioritaskan website resmi, halaman kontak, Google Business, atau OpenStreetMap. Jangan memakai LinkedIn/Facebook/Instagram sebagai website resmi.`,
     systemPrompt: `${COMMON_RULES} Anda adalah Scout: fokus pada identitas organisasi, website resmi, alamat, dan koordinat.`,
     outputSchema: PROFILE_SCHEMA,
   });
   const contactPromise = exaAnswer(env, {
     model: "exa-pro",
+    freeFirst,
+    task: "Ambil nama PIC, jabatan, e-mail, nomor HP/WhatsApp PIC (awalan 08 atau +628), dan nomor kantor entitas bila ada.",
+    searchQuery: [clean(lead.name), clean(lead.city), "kontak email telepon pimpinan"].filter(Boolean).join(" "),
     query: `Cari PIC yang dapat mengambil keputusan di ${prompt}. Prioritas: ${decisionRoles}. Temukan nama lengkap, jabatan, e-mail, nomor HP/WhatsApp seluler PIC (awalan 08 atau +628), dan nomor kantor entitas bila ada. Nomor PIC harus nomor seluler yang secara eksplisit dihubungkan dengan nama/jabatan PIC; jangan memakai nomor kantor pusat, resepsionis, atau customer service sebagai nomor PIC. Nomor kantor tetap dicatat sebagai nomor entitas. Sebutkan sumber yang mendukung nama, jabatan, dan nomor tersebut.`,
     systemPrompt: `${COMMON_RULES} Anda adalah Contact Finder: fokus pada orang yang tepat, jabatan, e-mail, dan nomor telepon. Jangan memakai data pribadi non-bisnis. Jangan mengarang atau menggabungkan nama dari satu sumber dengan nomor dari sumber lain tanpa bukti yang menghubungkannya.`,
     outputSchema: CONTACT_SCHEMA,
@@ -733,6 +865,9 @@ async function runPanel(lead, env) {
   // ulang sumber publik sendiri agar hasil tetap independen.
   const verifierPromise = exaAnswer(env, {
     model: "exa-pro",
+    freeFirst,
+    task: "Periksa ulang siapa PIC dan nomor telepon mana yang benar milik PIC, bukan nomor kantor/CS.",
+    searchQuery: [clean(lead.name), clean(lead.city), "nomor telepon kontak resmi"].filter(Boolean).join(" "),
     query: `Lakukan verifikasi independen untuk ${prompt}. Temukan dan periksa langsung website resmi, nama PIC atau pimpinan yang mengambil keputusan, jabatan, e-mail, nomor telepon/WhatsApp, alamat, dan koordinat. Prioritaskan ${decisionRoles}. Pastikan nomor telepon benar-benar milik PIC, bukan hanya nomor umum perusahaan. Jangan mengandalkan ringkasan agen lain. Buang klaim tanpa sumber publik; tandai konflik dan isi kosong/0 bila tidak yakin.`,
     systemPrompt: `${COMMON_RULES} Anda adalah Verifier independen. Bersikap skeptis, periksa sumber publik sendiri, dan hanya setujui data yang benar-benar didukung. Tolak nama atau nomor yang hanya muncul di direktori tanpa bukti keterkaitan dengan entitas.`,
     outputSchema: VERIFIER_SCHEMA,
@@ -755,6 +890,16 @@ async function runPanel(lead, env) {
     verifier,
     results: [profileResult, contactResult, verifierResult],
     sources: sourceList(profileResult, contactResult, verifierResult),
+    // Jumlah pencarian yang benar-benar dilayani sumber gratis pada tick ini,
+    // supaya kuota harian dihitung walau kunci Exa ada (Exa bisa kehabisan
+    // kuota dan robot beralih ke sumber gratis).
+    freeSearches: [profileResult, contactResult, verifierResult].filter(
+      (result) => result.provider && !/^Exa\b/i.test(result.provider),
+    ).length,
+    // Pencarian yang benar-benar dilayani Exa (dipakai untuk jatah harian).
+    exaSearches: [profileResult, contactResult, verifierResult].filter(
+      (result) => result.answer && !result.provider,
+    ).length,
     error: combinedError,
     complete: Boolean(
       profileResult.answer && contactResult.answer && verifierResult.answer,
@@ -818,15 +963,58 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     complete: false,
   };
 
-  if (clean(env.EXA_API_KEY)) {
+  const exaKeySet = Boolean(clean(env.EXA_API_KEY));
+  // Jangan panggil Exa selama 24 jam setelah server menolak karena kuota
+  // (HTTP 402). Tanpa ini setiap lead tetap mengirim 3 permintaan yang pasti
+  // gagal, dan kredit baru terpakai lagi begitu diisi.
+  const exaQuotaAt = Date.parse(await readMeta(db, "exa_quota_at").catch(() => ""));
+  const exaCoolingDown =
+    Number.isFinite(exaQuotaAt) && Date.now() - exaQuotaAt < 24 * 60 * 60 * 1000;
+  const exaUsage = await getExaSearchUsage(db);
+  const exaAllowed = exaKeySet && !exaCoolingDown && exaUsage.remaining > 0;
+  const panelEnv = exaAllowed ? env : { ...env, EXA_API_KEY: "" };
+  const freeReady = freeSearchConfigured(env);
+  if (exaKeySet || freeReady) {
+    // Panel memakai sampai tiga pencarian per lead. Kuota gratis dijaga agar
+    // tidak habis dalam sehari (Serper 2.500/hari, Tavily 1.000/bulan,
+    // Firecrawl 1.000/bulan). Bila kuota harian habis dan Exa tidak ada, lead
+    // dilewati tanpa riset panel.
+    const usage = await getFreeSearchUsage(db);
+    const allowed = exaAllowed || usage.remaining >= 3;
+    if (!allowed) {
+      console.error("free_search_daily_cap_reached");
+      panel.error = "Kuota pencarian gratis hari ini habis. Dicoba lagi besok.";
+    }
     try {
-      panel = await runPanel(lead, env);
+      if (allowed) {
+        panel = await runPanel(lead, panelEnv, { freeFirst: exaAllowed });
+      }
+      // Tagih kuota sesuai pencarian gratis yang benar-benar dipakai.
+      if (panel.freeSearches > 0) {
+        await takeFreeSearchQuota(db, panel.freeSearches);
+      }
+      // Tagih jatah Exa hanya untuk jawaban yang benar-benar dilayani Exa.
+      if (panel.exaSearches > 0) {
+        await takeExaSearchQuota(db, panel.exaSearches);
+      }
     } catch (error) {
       console.error(
         "corporate_research_panel_error",
         error instanceof Error ? error.message : "unknown error",
       );
       panel.error = "Panel AI tidak dapat dijalankan.";
+    }
+    // Catat bila Exa menolak karena kuota habis (HTTP 402). Panel lalu memakai
+    // sumber gratis, dan status robot menampilkan "kuota habis" agar tidak
+    // terlihat seolah kuota Exa masih tersedia.
+    if (
+      (panel.results || []).some((item) =>
+        /402|credits limit|kuota/i.test(String(item?.error || "")),
+      )
+    ) {
+      await writeMeta(db, "exa_quota_at", new Date().toISOString()).catch(
+        () => undefined,
+      );
     }
   }
 
@@ -843,13 +1031,27 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const profile = panel.profile || {};
   const contact = panel.contact || {};
   const verifier = panel.verifier || {};
-  const results = panel.results || [];
 
+  // Nomor kantor, website, dan koordinat dari Google Maps (Serper) lebih dulu,
+  // lalu OpenStreetMap, lalu sini.id (data AHU) sebagai pelengkap gratis.
+  let osmPlace = null;
+  let siniPlace = null;
+  if (!clean(lead.entityPhone) || !clean(lead.website) || !clean(lead.phone)) {
+    osmPlace = await googleMapsPlaceLookup(env, lead).catch(() => null);
+    if (!osmPlace) osmPlace = await osmPlaceLookup(lead).catch(() => null);
+    if (!clean(osmPlace?.phone) || !clean(osmPlace?.website)) {
+      siniPlace = await siniIdLookup(env, lead).catch(() => null);
+    }
+  }
+  const placePhone = clean(osmPlace?.phone) || clean(siniPlace?.phone);
+  const placeWebsite = clean(osmPlace?.website) || clean(siniPlace?.website);
+  const placeSource = recoverSource(osmPlace, siniPlace);
   const website = firstUsableWebsite([
     verifier.website,
     profile.officialWebsite,
     contact.website,
     lead.website,
+    placeWebsite,
   ]) || (isSocialOrAggregator(lead.website) ? "" : normalizeUrl(lead.website));
   const siteHost = hostOf(website);
   // Agen Klarifikasi keempat: OpenOSINT berjalan paralel dengan pembacaan
@@ -898,24 +1100,74 @@ export async function researchCorporateLead(db, leadId, env = {}) {
       /* halaman hint tidak bisa dibaca; panel tetap dipakai */
     }
   }
+  // Pembacaan halaman kontak lebih dalam: website dari Google Maps dibaca
+  // beranda dan halaman kontak/tim (fetch/Firecrawl), lalu AI mengambil nama
+  // PIC dan nomor HP dari teks halaman itu. Dijalankan hanya bila panel belum
+  // menemukan nama PIC atau nomor HP PIC.
+  const panelPerson = sanitizePicName(verifier.personName || contact.personName);
+  const panelMobile = selectMobilePhone(
+    clean([verifier.phone, contact.phone].filter(Boolean).join("; ")),
+  );
+  let deepContact = null;
+  if (website && (!panelPerson || !panelMobile)) {
+    deepContact = await deepContactLookup(env, website, {
+      name: lead.name,
+      city: lead.city,
+    }).catch(() => null);
+    if (deepContact?.citations?.length) {
+      panel.results = [
+        ...(panel.results || []),
+        {
+          answer: deepContact.answer,
+          citations: deepContact.citations,
+          provider: deepContact.provider,
+          error: deepContact.error || "",
+        },
+      ];
+      panel.sources = uniqueStrings([
+        ...(panel.sources || []),
+        ...deepContact.citations.map((item) => item.url),
+      ]);
+    }
+  }
+  const deep = deepContact?.answer || {};
+  const results = panel.results || [];
   const openosint = await openosintPromise;
 
-  const email = clean(verifier.email || contact.email || lead.email).toLowerCase();
+  const email = clean(
+    verifier.email || contact.email || deep.email || lead.email || siniPlace?.email,
+  ).toLowerCase();
   // Petunjuk kandidat yang sudah dibaca dari sumber publik diprioritaskan,
-  // lalu tetap diverifikasi terhadap halaman resmi. Panel tidak boleh
-  // menimpa nomor PIC dengan nomor sekolah/kantor yang lebih generik.
-  // Tim Klarifikasi harus menemukan nomor seluler PIC yang bisa dihubungi
-  // langsung. Nomor kantor/sekolah/hotel disimpan terpisah sebagai nomor
-  // entitas, bukan sebagai nomor PIC.
-  const phoneCandidate = clean(lead.phone || verifier.phone || contact.phone);
-  const mobilePhone = selectMobilePhone(phoneCandidate);
-  const entityPhone =
-    selectEntityPhone(phoneCandidate) || clean(lead.entityPhone);
-  const phone =
-    mobilePhone || formatPicPhones(phoneCandidate, 1) || phoneCandidate;
-  const personName = sanitizePicName(
-    lead.contactName || verifier.personName || contact.personName,
+  // lalu tetap diverifikasi terhadap halaman resmi. Nomor PIC hanya diambil
+  // dari panel AI atau nomor lama yang buktinya masih terikat ke nama PIC.
+  // Nomor HP perusahaan (Maps/OSM/sini.id) disimpan terpisah sebagai
+  // entityPhone, agar tidak pernah dikirim sebagai nomor PIC tanpa bukti.
+  const boundOldPhone =
+    hasBoundPicPhoneEvidence(lead) && picEvidenceMatchesLead(lead)
+      ? clean(lead.phone)
+      : "";
+  const panelPhoneCandidate = clean(
+    [verifier.phone, contact.phone, deep.phone].filter(Boolean).join("; "),
   );
+  const picCandidate = clean(
+    [panelPhoneCandidate, boundOldPhone].filter(Boolean).join("; "),
+  );
+  const companyPhone =
+    clean(lead.entityPhone) ||
+    placePhone ||
+    selectEntityPhone(panelPhoneCandidate) ||
+    (!boundOldPhone && isMobilePhone(lead.phone) ? clean(lead.phone) : "") ||
+    "";
+  const entityPhone = companyPhone;
+  const mobilePhone = selectMobilePhone(picCandidate);
+  const phone =
+    mobilePhone || formatPicPhones(picCandidate, 1) || boundOldPhone || "";
+  const personName =
+    sanitizePicName(verifier.personName) ||
+    sanitizePicName(contact.personName) ||
+    sanitizePicName(deep.personName) ||
+    sanitizePicName(lead.contactName) ||
+    "";
   // Agen Klarifikasi kelima: screening sanksi untuk nama perusahaan dan nama
   // PIC. Ini bukan verifikasi kepemilikan nomor/e-mail; hasilnya menjadi bukti
   // tambahan yang harus dibaca bersama bukti kontak lain.
@@ -923,7 +1175,12 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     { ...lead, name: lead.name, contactName: personName },
     env,
   );
-  const role = clean(lead.contactRole || verifier.role || contact.role);
+  const role =
+    sanitizePicRole(verifier.role) ||
+    sanitizePicRole(contact.role) ||
+    sanitizePicRole(deep.role) ||
+    sanitizePicRole(lead.contactRole) ||
+    "";
   const address = clean(
     verifier.address ||
       profile.address ||
@@ -1200,6 +1457,16 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   evidence.push(
     `Status validasi kontak PIC/koordinat: ${contactStatus}.`,
   );
+  if (deepContact?.answer && (clean(deepContact.answer.personName) || clean(deepContact.answer.phone))) {
+    evidence.push(
+      `Halaman kontak dibaca dengan ${deepContact.provider}${deepContact.citations?.[0]?.url ? ` (${deepContact.citations[0].url})` : ""}.`,
+    );
+  }
+  if (placePhone) {
+    evidence.push(
+      `Nomor perusahaan dari ${placeSource || "OpenStreetMap"}: ${placePhone}.`,
+    );
+  }
   if (personVerified) {
     evidence.push(
       `PIC ${personName}${role ? ` — ${role}` : ""} ditemukan pada sumber publik.`,
@@ -1232,6 +1499,34 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     evidence.push(...screening.evidence.slice(0, 3));
   }
 
+  // Langkah sintesis LLM (opsional) untuk Tim Klarifikasi: meninjau temuan
+  // Scout/Contact Finder/Verifier dan menambah catatan verifikasi. Tidak
+  // mengubah gate deterministik (telepon/e-mail/koordinat tetap diperiksa).
+  if (robotLlmConfigured(env)) {
+    const llm = await askRobotLLM(env, {
+      system:
+        "Anda adalah Verifier independen untuk tim Klarifikasi robot prospek ISP. Jawab 1-2 kalimat dalam Bahasa Indonesia. Jangan mengarang data; bila tidak yakin, katakan belum terbukti.",
+      user: [
+        `Entitas: ${clean(lead.name)} (${clean(lead.category) || "perusahaan"}) di ${[
+          lead.area,
+          lead.city,
+        ]
+          .filter(Boolean)
+          .join(", ")}.`,
+        `PIC: ${personName || "-"} (${role || "-"}); e-mail: ${email || "-"}; nomor HP PIC: ${phone || "-"}; nomor HP perusahaan: ${entityPhone || "-"}.`,
+        `Website: ${website || "-"}; koordinat: ${
+          coordinate ? `${coordinate.lat}, ${coordinate.lon}` : "-"
+        }.`,
+        `Bukti deterministik: ${evidence.slice(0, 6).join(" | ")}`,
+        "Apakah data kontak sudah konsisten dan terverifikasi? Sebutkan catatan singkat.",
+      ].join("\n"),
+      maxTokens: 240,
+    });
+    if (llm.ok) {
+      evidence.push(`LLM (${llm.provider}): ${llm.text}`);
+    }
+  }
+
   const now = new Date().toISOString();
   const region = regionCoordinate(lead.city, lead.area);
   const screeningFields = screeningFieldsForResearch(lead, screening);
@@ -1241,8 +1536,8 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     email: email || lead.email,
     phone: phone || lead.phone,
     entityPhone: entityPhone || lead.entityPhone || "",
-    contactName: sanitizePicName(personName || lead.contactName),
-    contactRole: role || lead.contactRole,
+    contactName: sanitizePicName(personName),
+    contactRole: sanitizePicRole(role),
     contactUrl,
     contactSource,
     latitude: coordinate?.lat || region?.latitude || 0,
@@ -1308,7 +1603,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     checked: site.pages.length,
     found: Boolean(nextLead.email || nextLead.phone || nextLead.contactName),
     webSearch: {
-      enabled: Boolean(clean(env.EXA_API_KEY)),
+      enabled: exaAllowed,
       error: panel.error || "",
     },
     validation: {

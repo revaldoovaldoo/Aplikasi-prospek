@@ -10,11 +10,11 @@ akun Freebuff (D1 + R2), sehingga bisa dibuka dari komputer maupun tablet.
 2. **Profil** — klik nama akun di pojok kiri bawah. Isi username (wajib),
    nomor WhatsApp/Telegram, dan alamat e-mail kontak. Username dipakai sebagai
    sapaan **Hallo …** di sidebar dan judul halaman, serta ditampilkan di pojok
-   kiri bawah. Blok **Laporan komisi** menyembunyikan total komisi sampai PIN
-   dimasukkan; tombol **Komisi** membuka rincian setelah PIN benar.
-   Pilihan **Password PO** di profil mengatur PIN 6 digit: **Change PIN Password
-   PO** meminta PIN lama lalu PIN baru, sedangkan **Forgot PIN Password PO**
-   memverifikasi e-mail yang tersimpan di profil sebelum PIN baru dibuat.
+   kiri bawah. Blok **Laporan komisi** menyembunyikan total komisi sampai
+   password log-in dimasukkan; tombol **Komisi** membuka rincian setelah password
+   benar. Tombol **Ubah Password log-in** di profil mengganti password masuk.
+   Password itu juga dipakai untuk membuka **Password PO**, jadi tidak ada PIN
+   terpisah lagi. Password baru disimpan sebagai hash PBKDF2 di D1.
 3. **Prospek** — tambah perusahaan: nama, lokasi, email (opsional),
    no. PIC (opsional), dan tanggal visit. Lokasi baru bisa ditambahkan langsung
    dari form (pilihan awal: Kota Bogor, Kab. Bogor, Jakarta).
@@ -54,16 +54,15 @@ akun Freebuff (D1 + R2), sehingga bisa dibuka dari komputer maupun tablet.
    file **PDF BAST** di perusahaan yang sama dan bisa diperbarui lewat
    **Perbarui BAST**.
 9. **Laporan komisi** — tombol **Komisi** di profil menampilkan komisi 10% per
-   PO beserta masa penerimaannya setelah PIN **Password PO** dimasukkan. Isi
+   PO beserta masa penerimaannya setelah password log-in dimasukkan. Isi
    **tanggal mulai komisi** (tanggal, bulan, tahun) per PO. Komisi tetap 10% dari
    nilai PO (tanpa nominal per bulan terpisah); lama kontrak menentukan berapa
    lama komisi diterima, dan bila lama kontrak tidak diisi komisi diterima 1 kali.
-10. **PIN komisi** — kartu PO di dashboard menampilkan komisi dalam keadaan
-   tertutup. Klik ikon mata, masukkan PIN 6 digit, dan jumlah komisi terbuka
+10. **Password komisi** — kartu PO di dashboard menampilkan komisi dalam keadaan
+   tertutup. Klik ikon mata, masukkan password log-in, dan jumlah komisi terbuka
    sampai ikon mata ditekan lagi. Menekan **Kembali ke profil** dari laporan
-   komisi mengunci total komisi lagi, baik di profil maupun dashboard. PIN
-   disimpan sebagai hash (PBKDF2) di profil, bukan angka aslinya, dan ikut
-   tersinkron ke akun.
+   komisi mengunci total komisi lagi, baik di profil maupun dashboard. Password
+   disimpan sebagai hash (PBKDF2) di D1, bukan teks aslinya.
 11. **Hitungan bulanan** — kartu **Penawaran** menghitung penawaran aktif dari
     tiap perusahaan (penawaran yang dibatalkan berkurang), sedangkan kartu
     **Cancel** dan catatan **Penawaran** menampilkan jumlah bulan berjalan.
@@ -236,7 +235,7 @@ Detail arsitektur dan audit gateway ada di
 
 **Pemicu 24/7.** Worker tidak hidup terus-menerus. Halaman Robot AI dan Corporate
 Engine menjalankan heartbeat saat dibuka, dan tombol **Jalankan sekarang**
-memproses batch manual. Untuk jadwal penuh, panggil endpoint berikut setiap 15 menit dari cron
+memproses batch manual. Untuk jadwal penuh, panggil endpoint berikut setiap 1 menit dari cron
 Cloudflare, GitHub Actions, atau scheduler lain:
 
 ```bash

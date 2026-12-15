@@ -192,8 +192,13 @@ export default function CorporateLeadDialog({
             </span>
             <div>
               <span>Nomor PIC</span>
-              {lead.phone ? (
-                <strong className="mono lead-detail-phone">{lead.phone}</strong>
+              {lead.phone || lead.entityPhone ? (
+                <strong className="mono lead-detail-phone">
+                  {[lead.phone, lead.entityPhone]
+                    .filter(Boolean)
+                    .filter((value, index, list) => list.indexOf(value) === index)
+                    .join(" / ")}
+                </strong>
               ) : (
                 <strong className="muted">Belum ditemukan</strong>
               )}

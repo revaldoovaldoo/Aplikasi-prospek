@@ -144,12 +144,23 @@ export const CORPORATE_FOCUS_AREAS = CORPORATE_CITIES.map((city) => ({
   query: "",
 }));
 
-export type CorporateCategory = "company" | "hotel" | "school";
+export type CorporateCategory =
+  | "company"
+  | "hotel"
+  | "school"
+  | "cafe"
+  | "university"
+  | "travel"
+  | "tourism";
 
 export const CORPORATE_CATEGORY_LABELS: Record<CorporateCategory, string> = {
   company: "Perusahaan",
   hotel: "Hotel",
   school: "Sekolah",
+  cafe: "Kafe",
+  university: "Universitas",
+  travel: "Travel/Biro Wisata",
+  tourism: "Tempat Wisata",
 };
 
 export interface CorporatePerson {
@@ -168,6 +179,7 @@ export interface CorporateLead {
   category: CorporateCategory;
   email: string;
   phone: string;
+  entityPhone?: string;
   website: string;
   contactName?: string;
   contactRole?: string;
@@ -341,6 +353,21 @@ export interface CorporatePublishParity {
   inSync: boolean;
 }
 
+export interface CorporateRobotFreeSources {
+  serper: boolean;
+  tavily: boolean;
+  firecrawl: boolean;
+  firecrawlKeySet?: boolean;
+  osm: boolean;
+  maps?: boolean;
+  sini?: boolean;
+  deepContact?: boolean;
+  day?: string;
+  used?: number;
+  cap?: number;
+  remaining?: number;
+}
+
 export interface CorporateRobotStatus {
   enabled: boolean;
   autoPublish: boolean;
@@ -351,6 +378,12 @@ export interface CorporateRobotStatus {
   whatsappConfigured: boolean;
   whatsappOutbox?: CorporateWhatsAppOutbox | null;
   exaConfigured: boolean;
+  /** True bila Exa menolak karena kuota habis dalam 24 jam terakhir. */
+  exaQuotaBlocked?: boolean;
+  /** Sumber riset gratis yang aktif dan pemakaian kuota hari ini. */
+  freeSources?: CorporateRobotFreeSources;
+  /** Jatah Exa hari ini (dibatasi agar kredit gratis tidak habis). */
+  exaBudget?: CorporateRobotFreeSources;
   openosintConfigured: boolean;
   screeningConfigured: boolean;
   screeningStats?: CorporateRobotScreeningStats;
@@ -699,7 +732,14 @@ export function companyFieldsFromLead(
     name: lead.name,
     ...(lead.website?.trim() ? { website: lead.website.trim() } : {}),
     ...(lead.email?.trim() ? { email: lead.email.trim() } : {}),
-    ...(lead.phone?.trim() ? { picPhone: lead.phone.trim() } : {}),
+    ...(lead.phone?.trim() || lead.entityPhone?.trim()
+      ? {
+          picPhone: [lead.phone?.trim(), lead.entityPhone?.trim()]
+            .filter(Boolean)
+            .filter((value, index, list) => list.indexOf(value) === index)
+            .join(" / "),
+        }
+      : {}),
     ...(location ? { location } : {}),
     ...(lead.contactName?.trim() ? { contactName: lead.contactName.trim() } : {}),
     ...(lead.contactRole?.trim() ? { contactRole: lead.contactRole.trim() } : {}),

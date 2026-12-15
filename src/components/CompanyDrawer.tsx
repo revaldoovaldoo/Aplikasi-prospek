@@ -11,6 +11,7 @@ import {
   type CompanyStatus,
 } from "../lib/data";
 import { downloadUrl, pdfUrl } from "../lib/api";
+import { isValidWhatsApp, normalizeWhatsApp, whatsappUrl } from "../lib/send";
 import { coordinateReviewStatus, websiteHost } from "../lib/corporate";
 import LocationMap, { googleMapsUrl } from "./LocationMap";
 import StatusBadge from "./StatusBadge";
@@ -33,6 +34,11 @@ import {
   UsersIcon,
 } from "./icons";
 
+type ShareNavigator = Navigator & {
+  canShare?: (data: { files?: File[] }) => boolean;
+  share?: (data: { files?: File[]; title?: string; text?: string }) => Promise<void>;
+};
+
 interface Props {
   company: Company | null;
   quote: QuoteRecord | null;
@@ -46,6 +52,7 @@ interface Props {
   onDelete: (company: Company) => void;
   onDeleteQuoteFile: (company: Company, quote: QuoteRecord, file: StoredFile) => void;
   onCreateQuote: (companyId: string) => void;
+  onMarkEmailSent?: (company: Company) => void;
 }
 
 function FileRow({
@@ -53,11 +60,15 @@ function FileRow({
   file,
   onPrint,
   onDelete,
+  onWhatsApp,
+  whatsappAfter,
 }: {
   label: string;
   file: StoredFile;
   onPrint: (file: StoredFile, label: string) => void;
   onDelete?: () => void;
+  onWhatsApp?: () => void;
+  whatsappAfter?: "print" | "trash";
 }) {
   return (
     <div className="drawer-file">
@@ -91,6 +102,21 @@ function FileRow({
         >
           <PrinterIcon size={16} />
         </button>
+        {whatsappAfter === "print" && onWhatsApp ? (
+          <button
+            type="button"
+            className="drawer-file-action"
+            onClick={onWhatsApp}
+            aria-label={`Kirim ${label} via WhatsApp`}
+            title="Kirim via WhatsApp"
+          >
+            <img
+              src="https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6b/WhatsApp.svg/3840px-WhatsApp.svg.png?utm_source=id.wikipedia.org&utm_campaign=index&utm_content=thumbnail"
+              alt="WhatsApp"
+              style={{ width: 16, height: 16, objectFit: "contain" }}
+            />
+          </button>
+        ) : null}
         {onDelete ? (
           <button
             type="button"
@@ -100,6 +126,21 @@ function FileRow({
             title="Hapus PDF"
           >
             <TrashIcon size={16} />
+          </button>
+        ) : null}
+        {whatsappAfter === "trash" && onWhatsApp ? (
+          <button
+            type="button"
+            className="drawer-file-action"
+            onClick={onWhatsApp}
+            aria-label={`Kirim ${label} via WhatsApp`}
+            title="Kirim via WhatsApp"
+          >
+            <img
+              src="https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6b/WhatsApp.svg/3840px-WhatsApp.svg.png?utm_source=id.wikipedia.org&utm_campaign=index&utm_content=thumbnail"
+              alt="WhatsApp"
+              style={{ width: 16, height: 16, objectFit: "contain" }}
+            />
           </button>
         ) : null}
       </div>
@@ -120,8 +161,11 @@ export default function CompanyDrawer({
   onDelete,
   onDeleteQuoteFile,
   onCreateQuote,
+  onMarkEmailSent,
 }: Props) {
   const [printTarget, setPrintTarget] = useState<{ file: StoredFile; label: string } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [emailMenuOpen, setEmailMenuOpen] = useState(false);
 
   useEffect(() => {
     if (!company) return;
@@ -134,6 +178,7 @@ export default function CompanyDrawer({
 
   useEffect(() => {
     setPrintTarget(null);
+    setEmailMenuOpen(false);
   }, [company?.id]);
 
   if (!company) return null;
@@ -156,6 +201,82 @@ export default function CompanyDrawer({
   const poStage =
     status === "po" || status === "bast-terkirim" || status === "bast-selesai";
   const quotePdfs = quote ? quoteFiles(quote) : [];
+  const emailSubject =
+    "Penawaran Solusi Layanan Internet, Infrastruktur Jaringan & Data Center - PT. Usaha Adi Sanggoro (ASNET)";
+  const emailBody = `Yth. ${company.contactName || "Bapak/Ibu"} ,\n\nPerkenalkan, saya Pane dari PT. Usaha Adi Sanggoro (ASNET).  Melalui email ini, kami bermaksud memperkenalkan layanan infrastruktur IT dan konektivitas terpadu kami yang dirancang khusus untuk mendukung kelancaran operasional di lingkungan perusahaan, hotel, maupun institusi pendidikan Anda.\n\nSebagai mitra penyedia layanan internet (ISP), ASNET menghadirkan solusi menyeluruh mulai dari hulu ke hilir, meliputi:\n- Layanan Internet Bisnis Berkecepatan Tinggi: Koneksi stabil dan andal untuk menunjang produktivitas harian.\n- Pengadaan & Upgrade Perangkat Jaringan: Pembaruan dan optimalisasi perangkat pendukung internet agar jaringan internal di area Anda berjalan maksimal tanpa hambatan.\n- Pembangunan Server & Layanan Data Center: Fasilitas penyimpanan data dan server yang aman untuk menyimpan serta mengelola file-file penting instansi Anda secara terpusat.\nSebagai bentuk komitmen terhadap kualitas dan keamanan layanan, saat ini infrastruktur Data Center ASNET telah dipercaya dan digunakan secara resmi oleh Pemerintah Kota Bogor.\n\nUntuk memberikan gambaran yang lebih detail mengenai spesifikasi layanan dan profil perusahaan kami, saya telah melampirkan booklet penawaran pada email ini agar dapat Bapak/Ibu pelajari terlebih dahulu.\n\nApabila Bapak/Ibu memiliki pertanyaan lebih lanjut atau ingin menjadwalkan diskusi serta survei kebutuhan di lokasi, silakan hubungi saya secara langsung melalui WhatsApp di nomor +6285156590261 atau bisa langsung meng-klik link ini https://api.whatsapp.com/send?phone=6285156590261 untuk bisa langsung menguhubungi saya.\n\nTerima kasih atas waktu dan perhatian Bapak/Ibu. Besar harapan kami untuk dapat menjalin kerja sama dan mendukung transformasi digital di instansi Anda.\n\nThank You\nBest Regards\n\nPane`;
+  // Satu URI mailto dipakai untuk aplikasi e-mail di HP dan untuk Zimbra.
+  // Alamat penerima sengaja tidak di-encode agar tetap terbaca oleh aplikasi
+  // e-mail HP. Subjek dan isi di-encode supaya tanda & dan baris baru utuh.
+  const emailTo = (company.email || "").trim();
+  const mailtoHref = `mailto:${emailTo}?subject=${encodeURIComponent(
+    emailSubject,
+  )}&body=${encodeURIComponent(emailBody)}`;
+  // Zimbra membuka formulir tulis di akar situs. Subjek dan isi dibawa di dalam
+  // parameter to sebagai mailto lengkap, karena Zimbra membacanya dari sana.
+  const webmailHref = `https://mail.adisanggoro.net/?view=compose&to=${encodeURIComponent(
+    mailtoHref,
+  )}`;
+
+  const sendPdfWhatsApp = async (file: StoredFile, label: string) => {
+    const target = normalizeWhatsApp(company?.picPhone ?? "");
+    if (!target || !isValidWhatsApp(company?.picPhone ?? "")) {
+      setToast("Nomor PIC belum valid. Isi nomor HP/WhatsApp PIC terlebih dahulu.");
+      window.setTimeout(() => setToast(null), 4000);
+      return;
+    }
+
+    // Coba bagikan PDF langsung ke aplikasi (termasuk WhatsApp) lewat Web Share.
+    // Ini satu-satunya cara browser membawa file PDF ke aplikasi lain.
+    const nav = navigator as ShareNavigator;
+    try {
+      const response = await fetch(pdfUrl(file.id), { credentials: "same-origin" });
+      if (response.ok) {
+        const blob = await response.blob();
+        const sharedFile = new File([blob], file.name || `${label}.pdf`, {
+          type: "application/pdf",
+        });
+        if (
+          typeof nav.canShare === "function" &&
+          nav.canShare({ files: [sharedFile] }) &&
+          typeof nav.share === "function"
+        ) {
+          await nav.share({
+            files: [sharedFile],
+            title: label,
+            text: `Berikut ${label} untuk ${company?.name ?? ""}. Kontak WhatsApp: ${target}`,
+          });
+          setToast("PDF dibagikan. Pilih WhatsApp dan kontak PIC pada menu bagikan.");
+          window.setTimeout(() => setToast(null), 4000);
+          return;
+        }
+      }
+    } catch (error) {
+      if ((error as DOMException | undefined)?.name === "AbortError") {
+        setToast("Pembagian PDF dibatalkan.");
+        window.setTimeout(() => setToast(null), 4000);
+        return;
+      }
+    }
+
+    // Cadangan: buka chat WhatsApp ke nomor PIC dan unduh PDF untuk dilampirkan.
+    const opened = window.open(
+      whatsappUrl(company?.picPhone ?? "", `Berikut ${label} untuk ${company?.name ?? ""}.`),
+      "_blank",
+    );
+    const anchor = document.createElement("a");
+    anchor.href = downloadUrl(file.id);
+    anchor.download = file.name;
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setToast(
+      opened
+        ? `WhatsApp dibuka ke nomor ${target}. PDF sudah diunduh; lampirkan PDF tersebut pada chat PIC.`
+        : `Popup diblokir. PDF sudah diunduh; buka chat WhatsApp ke nomor ${target} secara manual.`,
+    );
+    window.setTimeout(() => setToast(null), 4000);
+  };
 
   return createPortal(
     <>
@@ -250,6 +371,104 @@ export default function CompanyDrawer({
               <div>
                 <span>Tanggal visit</span>
                 <strong>{company.visitDate ? formatShortDate(company.visitDate) : "Belum visit"}</strong>
+              </div>
+            </div>
+
+            <div className="info-row">
+              <MailIcon size={16} />
+              <div>
+                <span>E-mail penawaran</span>
+                {company.email ? (
+                  <div className="email-send-row" style={{ position: "relative" }}>
+                    <button
+                      type="button"
+                      className={company.emailSentAt ? "btn btn-mini btn-email-sent" : "btn btn-email-pending"}
+                      title="Kirim e-mail (pilih HP atau Webmail)"
+                      aria-label="Kirim e-mail"
+                      aria-expanded={emailMenuOpen}
+                      onClick={() => setEmailMenuOpen((v) => !v)}
+                    >
+                      <img
+                        src={
+                          company.emailSentAt
+                            ? "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRuzl1mSMYeqMeuqYUBXnPTEB9f9OONrtLKuuJT06Pkkrm8K6ixa-MalNE&s=10"
+                            : "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQmlnTk0gZCnbyvoSa2bF_5A4aDVeKhZ6m41Xs5KE3k_VcD6OSDTMFN50A&s=10"
+                        }
+                        alt="Email"
+                        className={company.emailSentAt ? "email-btn-logo" : "email-btn-logo email-btn-logo-lg"}
+                      />
+                    </button>
+                    {emailMenuOpen ? (
+                      <>
+                        <div
+                          onClick={() => setEmailMenuOpen(false)}
+                          style={{ position: "fixed", inset: 0, zIndex: 9998 }}
+                        />
+                        <div
+                          style={{
+                            position: "absolute",
+                            top: "100%",
+                            left: 0,
+                            marginTop: 4,
+                            background: "#fff",
+                            border: "1px solid #d1d5db",
+                            borderRadius: 8,
+                            boxShadow: "0 4px 12px rgba(0,0,0,0.15)",
+                            zIndex: 9999,
+                            minWidth: 160,
+                            overflow: "hidden",
+                          }}
+                        >
+                          <a
+                            href={mailtoHref}
+                            className="email-menu-item"
+                            onClick={() => {
+                              onMarkEmailSent?.(company);
+                              setEmailMenuOpen(false);
+                            }}
+                            style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", textDecoration: "none", color: "#1f2937", fontSize: 13 }}
+                          >
+                            <img
+                              src="https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQmlnTk0gZCnbyvoSa2bF_5A4aDVeKhZ6m41Xs5KE3k_VcD6OSDTMFN50A&s=10"
+                              alt=""
+                              style={{ width: 16, height: 16, objectFit: "contain" }}
+                            />
+                            Email HP
+                          </a>
+                          <a
+                            href={webmailHref}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="email-menu-item"
+                            onClick={async () => {
+                              onMarkEmailSent?.(company);
+                              const clipText = emailBody;
+                              try {
+                                await navigator.clipboard.writeText(clipText);
+                                setToast("Isi e-mail lengkap disalin. Tempel (paste) di kolom isi webmail.");
+                              } catch {
+                                setToast("Webmail terbuka. Salin manual jika kolom tidak terisi.");
+                              }
+                              window.setTimeout(() => setToast(null), 4000);
+                              setEmailMenuOpen(false);
+                            }}
+                            style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 12px", textDecoration: "none", color: "#1f2937", fontSize: 13, borderTop: "1px solid #e5e7eb" }}
+                          >
+                            <GlobeIcon size={14} />
+                            Email Webmail
+                          </a>
+                        </div>
+                      </>
+                    ) : null}
+                    {company.emailSentAt ? (
+                      <span className="muted">
+                        {formatShortDate(company.emailSentAt)} · Email terkirim
+                      </span>
+                    ) : null}
+                  </div>
+                ) : (
+                  <strong className="muted">Belum ada e-mail</strong>
+                )}
               </div>
             </div>
           </div>
@@ -363,6 +582,10 @@ export default function CompanyDrawer({
                     file={saved}
                     onPrint={(file, label) => setPrintTarget({ file, label })}
                     onDelete={() => onDeleteQuoteFile(company, quote, saved)}
+                    onWhatsApp={
+                      index === 0 ? () => sendPdfWhatsApp(saved, "PDF penawaran terbaru") : undefined
+                    }
+                    whatsappAfter={index === 0 ? "trash" : undefined}
                   />
                 ))}
               </div>
@@ -462,6 +685,8 @@ export default function CompanyDrawer({
                       label="PDF BAST"
                       file={quote.bastFile}
                       onPrint={(file, label) => setPrintTarget({ file, label })}
+                      onWhatsApp={() => sendPdfWhatsApp(quote.bastFile!, "PDF BAST")}
+                      whatsappAfter="print"
                     />
                   ) : (
                     <p className="bast-empty-copy">
@@ -554,6 +779,27 @@ export default function CompanyDrawer({
         </div>
         </aside>
       </div>
+      {toast ? (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            position: "fixed",
+            bottom: 20,
+            left: "50%",
+            transform: "translateX(-50%)",
+            background: "#1f2937",
+            color: "#fff",
+            padding: "10px 14px",
+            borderRadius: 8,
+            fontSize: 13,
+            zIndex: 10000,
+            boxShadow: "0 4px 12px rgba(0,0,0,0.2)",
+          }}
+        >
+          {toast}
+        </div>
+      ) : null}
       <PdfPrintDialog
         open={Boolean(printTarget)}
         file={printTarget?.file ?? null}

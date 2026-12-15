@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { Company, PoPinCredential, Profile, QuoteRecord } from "../types";
+import type { Company, Profile, QuoteRecord } from "../types";
 import {
   commissionPlan,
   formatCompactIDR,
@@ -9,12 +9,11 @@ import {
   formatYears,
   type CommissionPlan,
 } from "../lib/data";
-import type { SessionUser } from "../lib/api";
+import { changeOwnerPassword, type SessionUser } from "../lib/api";
 import { Modal } from "./Dialogs";
 import {
   ArrowLeftIcon,
   CalendarIcon,
-  KeyIcon,
   LockIcon,
   MailIcon,
   PhoneIcon,
@@ -28,18 +27,16 @@ interface Props {
   profile: Profile | undefined;
   quotes: QuoteRecord[];
   companies: Company[];
-  poPin: PoPinCredential | undefined;
   commissionUnlocked: boolean;
   onClose: () => void;
   onSave: (profile: Profile) => void;
   onCommissionStart: (quoteId: string, start: string) => void;
   onUnlockCommission: (after: () => void) => void;
   onLockCommission: () => void;
-  onOpenPoPin: (mode: "setup" | "change" | "forgot") => void;
   onOpenRobot: () => void;
 }
 
-type View = "profile" | "commission" | "po-pin";
+type View = "profile" | "commission" | "password";
 
 function accountName(user: SessionUser): string {
   return user.name?.trim() || user.email?.trim() || "Akun Freebuff";
@@ -115,21 +112,26 @@ export default function ProfileDialog({
   profile,
   quotes,
   companies,
-  poPin,
   commissionUnlocked,
   onClose,
   onSave,
   onCommissionStart,
   onUnlockCommission,
   onLockCommission,
-  onOpenPoPin,
   onOpenRobot,
 }: Props) {
   const [view, setView] = useState<View>("profile");
   const [username, setUsername] = useState("");
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
+  const [photo, setPhoto] = useState("");
   const [error, setError] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [passwordError, setPasswordError] = useState("");
+  const [passwordNotice, setPasswordNotice] = useState("");
+  const [passwordBusy, setPasswordBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -137,8 +139,15 @@ export default function ProfileDialog({
     setUsername(profile?.username ?? "");
     setPhone(profile?.phone ?? "");
     setEmail(profile?.email ?? "");
+    setPhoto(profile?.photo ?? "");
     setError("");
-  }, [open, profile?.username, profile?.phone, profile?.email]);
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setPasswordError("");
+    setPasswordNotice("");
+    setPasswordBusy(false);
+  }, [open, profile?.username, profile?.phone, profile?.email, profile?.photo]);
 
   const displayName = accountName(user);
   const initial = (username.trim() || displayName).slice(0, 1).toUpperCase();
@@ -182,8 +191,40 @@ export default function ProfileDialog({
       setError("Alamat e-mail belum benar.");
       return;
     }
-    onSave({ username: name, phone: phone.trim(), email: contactEmail });
+    onSave({ username: name, phone: phone.trim(), email: contactEmail, photo });
     onClose();
+  };
+
+  const submitPassword = async () => {
+    if (passwordBusy) return;
+    setPasswordError("");
+    setPasswordNotice("");
+    if (!currentPassword) {
+      setPasswordError("Masukkan password sekarang.");
+      return;
+    }
+    if (newPassword.length < 8) {
+      setPasswordError("Password baru minimal 8 karakter.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError("Ulangi password baru dengan isian yang sama.");
+      return;
+    }
+    setPasswordBusy(true);
+    try {
+      await changeOwnerPassword(currentPassword, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordNotice("Password diganti. Pakai password baru saat masuk berikutnya.");
+    } catch (caught) {
+      setPasswordError(
+        caught instanceof Error ? caught.message : "Password belum bisa diganti.",
+      );
+    } finally {
+      setPasswordBusy(false);
+    }
   };
 
   return (
@@ -193,15 +234,15 @@ export default function ProfileDialog({
       title={
         view === "commission"
           ? "Laporan komisi"
-          : view === "po-pin"
-            ? "Password PO"
+          : view === "password"
+            ? "Ubah Password log-in"
             : "Profil"
       }
       subtitle={
         view === "commission"
           ? "Komisi 10% dari nilai PO beserta masa penerimaannya."
-          : view === "po-pin"
-            ? "PIN 6 digit untuk membuka nilai komisi PO."
+          : view === "password"
+            ? "Password ini dipakai untuk masuk dan membuka Password PO."
             : "Nama dan kontak yang dipakai di aplikasi."
       }
       width={view === "commission" ? 760 : 540}
@@ -299,7 +340,7 @@ export default function ProfileDialog({
             </div>
           )}
         </div>
-      ) : view === "po-pin" ? (
+      ) : view === "password" ? (
         <div className="po-pin-settings">
           <button
             type="button"
@@ -309,50 +350,76 @@ export default function ProfileDialog({
             <ArrowLeftIcon size={14} /> Kembali ke profil
           </button>
 
-          <div className={`po-pin-status ${poPin ? "is-active" : ""}`}>
-            <span className="po-pin-status-icon">
-              {poPin ? <LockIcon size={18} /> : <KeyIcon size={18} />}
-            </span>
-            <div>
-              <strong>{poPin ? "PIN Password PO aktif" : "PIN Password PO belum dibuat"}</strong>
-              <span>
-                {poPin
-                  ? "Komisi PO hanya terbuka setelah PIN 6 digit dimasukkan."
-                  : "Buat PIN agar jumlah komisi tidak terlihat oleh orang lain."}
+          <div className="form-grid">
+            <div className="field field-full">
+              <label htmlFor="owner-current-password">Password sekarang</label>
+              <input
+                id="owner-current-password"
+                type="password"
+                autoComplete="current-password"
+                autoFocus
+                value={currentPassword}
+                onChange={(event) => {
+                  setCurrentPassword(event.target.value);
+                  setPasswordError("");
+                  setPasswordNotice("");
+                }}
+              />
+            </div>
+
+            <div className="field field-full">
+              <label htmlFor="owner-new-password">Password baru</label>
+              <input
+                id="owner-new-password"
+                type="password"
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(event) => {
+                  setNewPassword(event.target.value);
+                  setPasswordError("");
+                  setPasswordNotice("");
+                }}
+              />
+              <span className="field-hint">
+                Minimal 8 karakter. Password ini dipakai untuk masuk dan membuka Password PO.
               </span>
+            </div>
+
+            <div className="field field-full">
+              <label htmlFor="owner-confirm-password">Ulangi password baru</label>
+              <input
+                id="owner-confirm-password"
+                type="password"
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(event) => {
+                  setConfirmPassword(event.target.value);
+                  setPasswordError("");
+                  setPasswordNotice("");
+                }}
+              />
             </div>
           </div>
 
-          <div className="po-pin-actions">
-            <button
-              type="button"
-              className="po-pin-action"
-              onClick={() => onOpenPoPin(poPin ? "change" : "setup")}
-            >
-              <KeyIcon size={17} />
-              <div>
-                <strong>Change PIN Password PO</strong>
-                <span>Masukkan PIN lama, lalu tentukan PIN baru.</span>
-              </div>
-            </button>
-            <button
-              type="button"
-              className="po-pin-action"
-              onClick={() => onOpenPoPin("forgot")}
-            >
-              <MailIcon size={17} />
-              <div>
-                <strong>Forgot PIN Password PO</strong>
-                <span>Pulihkan akses dengan e-mail yang tersimpan di profil.</span>
-              </div>
-            </button>
-          </div>
+          {passwordError ? <p className="form-error">{passwordError}</p> : null}
+          {passwordNotice ? <p className="field-hint">{passwordNotice}</p> : null}
+
+          <button
+            type="button"
+            className="btn btn-primary profile-pin-btn"
+            disabled={passwordBusy}
+            onClick={submitPassword}
+          >
+            <LockIcon size={15} /> {passwordBusy ? "Menyimpan…" : "Simpan password"}
+          </button>
         </div>
       ) : (
         <>
           <div className="profile-identity">
             <span className="profile-avatar">
-              {user.picture ? (
+              {photo ? (
+                <img src={photo} alt="" />
+              ) : user.picture ? (
                 <img src={user.picture} alt="" referrerPolicy="no-referrer" />
               ) : (
                 initial
@@ -361,6 +428,45 @@ export default function ProfileDialog({
             <div>
               <strong>{displayName}</strong>
               <span>{user.email || "Email akun tidak tersedia"}</span>
+              <label className="link-btn" style={{ marginTop: 6, cursor: "pointer" }}>
+                Unggah foto profil
+                <input
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const img = new Image();
+                      img.onload = () => {
+                        const max = 256;
+                        const scale = Math.min(1, max / Math.max(img.width, img.height));
+                        const canvas = document.createElement("canvas");
+                        canvas.width = Math.round(img.width * scale);
+                        canvas.height = Math.round(img.height * scale);
+                        const ctx = canvas.getContext("2d");
+                        if (!ctx) return;
+                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                        setPhoto(canvas.toDataURL("image/jpeg", 0.85));
+                      };
+                      img.src = String(reader.result);
+                    };
+                    reader.readAsDataURL(file);
+                    event.target.value = "";
+                  }}
+                />
+              </label>
+              {photo ? (
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => setPhoto("")}
+                >
+                  Hapus foto
+                </button>
+              ) : null}
             </div>
           </div>
 
@@ -436,19 +542,18 @@ export default function ProfileDialog({
           <div className="profile-pin">
             <div className="profile-pin-head">
               <LockIcon size={15} />
-              <strong>Password PO</strong>
+              <strong>Password log-in &amp; Password PO</strong>
             </div>
             <p>
-              {poPin
-                ? "PIN aktif. Ubah atau pulihkan PIN lewat menu Password PO."
-                : "Belum ada PIN. Buat PIN agar jumlah komisi PO terkunci."}
+              Satu password untuk masuk aplikasi dan membuka jumlah komisi PO. Tidak ada
+              PIN terpisah lagi.
             </p>
             <button
               type="button"
               className="btn btn-secondary profile-pin-btn"
-              onClick={() => setView("po-pin")}
+              onClick={() => setView("password")}
             >
-              <LockIcon size={15} /> Password PO
+              <LockIcon size={15} /> Ubah Password log-in
             </button>
           </div>
 
@@ -490,7 +595,7 @@ export default function ProfileDialog({
             <p>
               {totalCommission > 0
                 ? !commissionUnlocked
-                  ? "Klik Komisi lalu masukkan PIN untuk membuka laporan."
+                  ? "Klik Komisi lalu masukkan password log-in untuk membuka laporan."
                   : unsetCount > 0
                     ? `${unsetCount} PO belum diatur tanggal mulai komisinya.`
                     : "Semua PO sudah punya tanggal mulai komisi."

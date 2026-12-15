@@ -13,6 +13,7 @@ import {
   type CorporateRobotStatus,
 } from "../lib/corporate";
 import {
+  chatWithLeader,
   detectCorporateRobotTelegram,
   fetchCorporateRobot,
   relabelCorporateRegions,
@@ -30,6 +31,7 @@ function robotTime(value: string | undefined): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "—";
   return date.toLocaleString("id-ID", {
+    timeZone: "Asia/Jakarta",
     day: "2-digit",
     month: "short",
     hour: "2-digit",
@@ -203,7 +205,7 @@ function RobotPanel({
             </h2>
             <p>
               Finding → Klarifikasi → Validasi → Publish. Robot berjalan sendiri
-              setiap 15 menit tanpa perlu membuka halaman atau menekan tombol.
+              setiap 1 menit tanpa perlu membuka halaman atau menekan tombol.
             </p>
           </div>
         </div>
@@ -214,18 +216,6 @@ function RobotPanel({
         </div>
       </div>
 
-      <div className="robot-leader">
-        <span className="robot-leader-badge">AI Leader</span>
-        <div>
-          <strong>AI Leader memantau Finding, Klarifikasi, dan Publish</strong>
-          <span>
-            Tanyakan progress tim, jumlah prospek, atau status penawaran lewat
-            pesan Telegram ke bot ini. Ketik <code>kirim ulang pesan macet</code>{" "}
-            untuk mengirim ulang pesan failed/needs_review yang aman. Pesan
-            uncertain tidak disertakan agar tidak terjadi duplikat.
-          </span>
-        </div>
-      </div>
 
       <div className="robot-relabel">
         <div className="robot-results-head">
@@ -393,21 +383,87 @@ function RobotPanel({
 
       {!status?.exaConfigured ? (
         <p className="robot-note">
-          Exa belum aktif. Buat API key di{" "}
-          <a
-            href="https://dashboard.exa.ai/api-keys"
-            target="_blank"
-            rel="noreferrer"
-          >
-            dashboard.exa.ai/api-keys
-          </a>
-          , lalu simpan sebagai <code>EXA_API_KEY</code> di Sites → Secrets.
+          Exa belum aktif atau kuotanya habis. Robot tetap berjalan dengan
+          sumber gratis: Serper, Tavily, Firecrawl, dan OpenStreetMap. Isi{" "}
+          <code>SERPER_API_KEY</code>, <code>TAVILY_API_KEY</code>, atau{" "}
+          <code>FIRECRAWL_API_KEY</code> di Secrets untuk menambah kuota.
         </p>
       ) : null}
 
       <div className="robot-meta">
-        <span className={`robot-chip ${status?.exaConfigured ? "ok" : "warn"}`}>
-          <SearchIcon size={13} /> Exa {status?.exaConfigured ? "aktif" : "belum aktif"}
+        <span
+          className={`robot-chip ${
+            status?.exaConfigured && !status.exaQuotaBlocked ? "ok" : "warn"
+          }`}
+          title={
+            status?.exaQuotaBlocked
+              ? "Exa menolak karena kuota habis. Robot memakai sumber gratis."
+              : "Pencarian lintas web Exa"
+          }
+        >
+          <SearchIcon size={13} /> Exa{" "}
+          {status?.exaQuotaBlocked
+            ? "kuota habis"
+            : status?.exaConfigured
+              ? "aktif"
+              : "belum aktif"}
+        </span>
+        <span
+          className={`robot-chip ${status?.freeSources?.serper ? "ok" : "warn"}`}
+          title="Sumber gratis 1: Google lewat Serper"
+        >
+          <SearchIcon size={13} /> Serper{" "}
+          {status?.freeSources?.serper ? "aktif" : "belum aktif"}
+        </span>
+        <span
+          className={`robot-chip ${status?.freeSources?.tavily ? "ok" : "warn"}`}
+          title="Sumber gratis 2: Tavily (1.000 pencarian/bulan)"
+        >
+          <SearchIcon size={13} /> Tavily{" "}
+          {status?.freeSources?.tavily ? "aktif" : "belum aktif"}
+        </span>
+        <span
+          className={`robot-chip ${status?.freeSources?.firecrawl ? "ok" : "warn"}`}
+          title="Sumber gratis 3: Firecrawl untuk pencarian dan baca halaman"
+        >
+          <SearchIcon size={13} /> Firecrawl{" "}
+          {status?.freeSources?.firecrawl
+            ? status.freeSources.firecrawlKeySet
+              ? "aktif"
+              : "aktif (tanpa kunci)"
+            : "belum aktif"}
+        </span>
+        <span
+          className={`robot-chip ${status?.freeSources?.maps ? "ok" : "warn"}`}
+          title="Nomor kantor dan koordinat dari Google Maps lewat Serper"
+        >
+          Google Maps {status?.freeSources?.maps ? "aktif" : "belum aktif"}
+        </span>
+        <span
+          className={`robot-chip ${status?.freeSources?.sini ? "ok" : "warn"}`}
+          title="sini.id (data AHU) untuk nomor dan website perusahaan lewat Serper"
+        >
+          sini.id {status?.freeSources?.sini ? "aktif" : "belum aktif"}
+        </span>
+        <span
+          className={`robot-chip ${status?.freeSources?.deepContact ? "ok" : "warn"}`}
+          title="Website dibaca lebih dalam (Firecrawl) lalu AI mengambil nama dan nomor PIC"
+        >
+          Halaman kontak {status?.freeSources?.deepContact ? "aktif" : "belum aktif"}
+        </span>
+        <span className={`robot-chip ${status?.freeSources?.osm ? "ok" : "warn"}`}>
+          OpenStreetMap {status?.freeSources?.osm ? "aktif" : "belum aktif"}
+        </span>
+        <span className="robot-chip">
+          Pencarian gratis hari ini: {status?.freeSources?.used ?? 0}/
+          {status?.freeSources?.cap ?? 240}
+        </span>
+        <span
+          className="robot-chip"
+          title="Exa dibatasi 40 pencarian per hari agar kredit gratis tidak habis"
+        >
+          Jatah Exa hari ini: {status?.exaBudget?.used ?? 0}/
+          {status?.exaBudget?.cap ?? 40}
         </span>
         <span className={`robot-chip ${status?.openosintConfigured ? "ok" : "warn"}`}>
           <SearchIcon size={13} /> OpenOSINT{" "}
@@ -576,7 +632,7 @@ function RobotPanel({
       <div className="robot-setup robot-setup-ok">
         <CheckIcon size={15} />
         <span>
-          Scheduler 24/7 aktif melalui GitHub Actions OIDC. Robot berjalan setiap 15
+          Scheduler 24/7 aktif melalui GitHub Actions OIDC. Robot berjalan setiap 1
           menit tanpa membuka halaman ini. Tidak ada tombol jeda atau jalankan manual.
         </span>
       </div>
@@ -668,6 +724,10 @@ export default function RobotPage({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [chatMessages, setChatMessages] = useState<{ role: "user" | "leader"; text: string }[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
   const [chatId, setChatId] = useState("");
   const [selected, setSelected] = useState<CorporateLead | null>(null);
   const [selectedEvidence, setSelectedEvidence] = useState<string[]>([]);
@@ -676,6 +736,31 @@ export default function RobotPage({
   const [screeningBusy, setScreeningBusy] = useState(false);
   const [relabel, setRelabel] = useState<CorporateRelabelPlan | null>(null);
   const [relabelBusy, setRelabelBusy] = useState("");
+
+  async function sendLeaderChat() {
+    const message = chatInput.trim();
+    if (!message || chatBusy) return;
+    setChatMessages((prev) => [...prev, { role: "user", text: message }]);
+    setChatInput("");
+    setChatBusy(true);
+    setError("");
+    try {
+      const result = await chatWithLeader(message);
+      setChatMessages((prev) => [
+        ...prev,
+        { role: "leader", text: result.reply || "(tidak ada balasan)" },
+      ]);
+      if (result.executed) void loadRobot();
+    } catch (chatError) {
+      setError(errorMessage(chatError));
+      setChatMessages((prev) => [
+        ...prev,
+        { role: "leader", text: "Gagal menghubungi AI Leader." },
+      ]);
+    } finally {
+      setChatBusy(false);
+    }
+  }
 
   async function loadRobot() {
     try {
@@ -925,11 +1010,7 @@ export default function RobotPage({
         <div>
           <p className="eyebrow">Profil · Autopilot</p>
           <h1>Robot AI</h1>
-          <p className="page-sub">
-            Pantau pekerjaan Finding, Klarifikasi, Validasi, dan Publish. Robot berjalan
-            otomatis 24/7, menyimpan hanya lead yang tervalidasi ke Prospek, dan
-            mengirim lokasi serta kontak PIC ke Telegram.
-          </p>
+
         </div>
         <div className="page-head-actions">
           <button type="button" className="btn btn-secondary" onClick={onOpenProfile}>
@@ -957,6 +1038,77 @@ export default function RobotPage({
         onAuditRelabel={() => void auditRelabel()}
         onApplyRelabel={() => void applyRelabel()}
       />
+
+
+      <button
+        type="button"
+        className="robot-leader-fab"
+        onClick={() => setChatOpen((open) => !open)}
+        aria-label="Buka chat AI Leader"
+        title="Chat dengan AI Leader"
+      >
+        <img
+          src="https://static.vecteezy.com/system/resources/previews/049/798/022/non_2x/ai-head-generate-icon-machine-learning-micropchip-symbol-ml-icon-artificial-intelligence-sign-head-illustration-image-isolated-on-white-background-vector.jpg"
+          alt="AI Leader"
+        />
+      </button>
+
+      {chatOpen ? (
+        <div className="robot-leader-widget" role="dialog" aria-label="Chat dengan AI Leader">
+          <div className="robot-leader-widget-head">
+            <img
+              src="https://img.magnific.com/premium-vector/ai-assistant-logo-with-human-head-silhouette-chat-bubble-inside-symbolizing-communication_159025-6277.jpg?semt=ais_hybrid&w=740&q=80"
+              alt="AI Leader"
+              className="robot-leader-widget-banner"
+            />
+            <button
+              type="button"
+              className="robot-leader-widget-close"
+              onClick={() => setChatOpen(false)}
+              aria-label="Tutup chat"
+            >
+              ×
+            </button>
+          </div>
+          <div className="robot-leader-chat-log">
+            {chatMessages.length === 0 ? (
+              <p className="stat-note">
+                Belum ada percakapan. Coba: "jalankan robot" atau "status tim".
+              </p>
+            ) : (
+              chatMessages.map((msg, index) => (
+                <div
+                  key={index}
+                  className={`robot-leader-chat-msg ${msg.role === "user" ? "user" : "leader"}`}
+                >
+                  <strong>{msg.role === "user" ? "Anda" : "AI Leader"}</strong>
+                  <pre>{msg.text}</pre>
+                </div>
+              ))
+            )}
+          </div>
+          <div className="robot-leader-chat-input">
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(event) => setChatInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void sendLeaderChat();
+              }}
+              placeholder="Ketik perintah ke AI Leader..."
+              disabled={chatBusy}
+            />
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void sendLeaderChat()}
+              disabled={chatBusy || !chatInput.trim()}
+            >
+              {chatBusy ? "Mengirim…" : "Kirim"}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <CorporateLeadDialog
         lead={selected}

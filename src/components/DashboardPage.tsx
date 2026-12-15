@@ -222,7 +222,7 @@ export default function DashboardPage({
                   aria-label={
                     commissionUnlocked
                       ? "Sembunyikan jumlah komisi"
-                      : "Tampilkan jumlah komisi dengan PIN"
+                      : "Tampilkan jumlah komisi dengan password log-in"
                   }
                   title={
                     commissionUnlocked
@@ -339,6 +339,7 @@ export default function DashboardPage({
                     <th>Lokasi</th>
                     <th>Kontak PIC</th>
                     <th>Tanggal visit</th>
+                    <th>Email Status</th>
                     <th>Status</th>
                     <th aria-label="Aksi" />
                   </tr>
@@ -383,6 +384,19 @@ export default function DashboardPage({
                         <td>
                           <span className={company.visitDate ? "" : "muted"}>
                             {company.visitDate ? formatShortDate(company.visitDate) : "Belum visit"}
+                          </span>
+                        </td>
+                        <td>
+                          <span className={company.emailSentAt ? "" : "muted"}>
+                            {company.emailSentAt ? (
+                              <>
+                                Terkirim
+                                <br />
+                                <span className="cell-sub">{formatShortDate(company.emailSentAt)}</span>
+                              </>
+                            ) : (
+                              "Belum E-mail"
+                            )}
                           </span>
                         </td>
                         <td>

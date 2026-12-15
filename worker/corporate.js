@@ -5,6 +5,7 @@
  */
 
 import { selectPicPhone } from "./phone.js";
+import { freePanelAnswer } from "./freeSources.js";
 
 /**
  * Bbox mencakup seluruh batas administratif wilayah, bukan hanya pusat kota.
@@ -393,8 +394,32 @@ export const CORPORATE_CATEGORIES = [
     keep: 30,
   },
   {
+    key: "cafe",
+    selector: 'nwr["amenity"="cafe"]',
+    fetchLimit: 120,
+    keep: 30,
+  },
+  {
     key: "school",
-    selector: 'nwr["amenity"~"^(school|college|university)$"]',
+    selector: 'nwr["amenity"~"^(school|college)$"]',
+    fetchLimit: 120,
+    keep: 30,
+  },
+  {
+    key: "university",
+    selector: 'nwr["amenity"="university"]',
+    fetchLimit: 80,
+    keep: 20,
+  },
+  {
+    key: "travel",
+    selector: 'nwr["office"="travel_agent"]',
+    fetchLimit: 100,
+    keep: 25,
+  },
+  {
+    key: "tourism",
+    selector: 'nwr["tourism"~"^(attraction|viewpoint|museum|theme_park|zoo|aquarium|gallery|camp_site)$"]',
     fetchLimit: 120,
     keep: 30,
   },
@@ -415,7 +440,7 @@ const USER_AGENT =
 const REFRESH_MIN_MS = 30 * 60 * 1000;
 // Naikkan versi ini bila cara membaca data OSM berubah (mis. perbaikan
 // koordinat), agar cache lama otomatis ditarik ulang, bukan dianggap segar.
-const REFRESH_DATA_VERSION = 3;
+const REFRESH_DATA_VERSION = 4;
 const FETCH_TIMEOUT_MS = 25000;
 
 const SCHEMA_SQL = [
@@ -1632,7 +1657,7 @@ function htmlToLines(html) {
 }
 
 const PIC_PLACEHOLDER_RE =
-  /\b(?:tidak\s+(?:tersedia|disebutkan|diketahui|ada|bernama)|belum\s+(?:diketahui|ada)|unknown|n\/?a|data(?:\s+tahun)?|pada\s+data|historis|disebut\s+sebagai|tanpa\s+nama|operator\s+tercatat|data\s+publik)\b/i;
+  /\b(?:tidak\s+(?:tersedia|disebutkan|diketahui|ditemukan|ada|bernama|spesifik|dipublikasikan|tercantum|terdaftar|terverifikasi|dipastikan)|belum\s+(?:diketahui|ada|ditemukan)|unknown|n\/?a|data(?:\s+tahun)?|pada\s+data|historis|disebut\s+sebagai|tanpa\s+nama|operator\s+tercatat|data\s+publik)\b/i;
 const PIC_LABEL_RE =
   /\b(?:resepsionis|receptionist|front\s*desk|front\s*office|customer\s*service|layanan\s+pelanggan|call\s*center|operator|admin(?:istrasi)?|sekretariat|security|satpam|office\s*boy|pic|kontak\s*person|contact\s*person)\b/i;
 const PIC_ROLE_IN_NAME_RE =
@@ -1701,6 +1726,23 @@ export function sanitizePicName(value) {
     return "";
   }
   return text;
+}
+
+/**
+ * Bersihkan jabatan PIC dari sisa placeholder ("0", '""', "Tidak ditemukan").
+ * Jabatan kosong setelah dibersihkan dikembalikan sebagai string kosong.
+ */
+export function sanitizePicRole(value) {
+  const role = clean(value)
+    .replace(/^["'`“”]+|["'`“”]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!role) return "";
+  if (/^(?:0+|-+|\.+|tidak\s+ditemukan|belum\s+ditemukan|tidak\s+tersedia|unknown|n\/?a)$/i.test(role)) {
+    return "";
+  }
+  if (/\b(?:tidak\s+ditemukan|belum\s+ditemukan)\b/i.test(role)) return "";
+  return role.slice(0, 80);
 }
 
 function cleanPersonName(value) {
@@ -2135,7 +2177,7 @@ function parseExaAnswer(value) {
  * hanya mengembalikan hasil pencarian, endpoint ini meminta model menyusun
  * jawaban terstruktur dengan sitasi.
  */
-export async function exaAnswer(env, options = {}) {
+async function exaAnswerDirect(env, options = {}) {
   const key = exaKey(env);
   if (!key) return { enabled: false, answer: null, citations: [], error: "" };
   const query = clean(options.query);
@@ -2207,6 +2249,75 @@ export async function exaAnswer(env, options = {}) {
     };
   }
 }
+
+/**
+ * Panel riset dengan cadangan gratis: Exa dulu; bila kunci tidak ada, kuota
+ * habis (402), atau jawaban kosong, pakai Serper/Tavily/Firecrawl/OpenStreetMap
+ * plus AI yang hanya membaca teks sumber itu.
+ */
+export async function exaAnswer(env, options = {}) {
+  // Mode hemat kredit: sumber gratis dicoba dulu. Exa hanya dipanggil bila
+  // sumber gratis belum menemukan nama PIC atau nomor. Ini memotong biaya
+  // Exa dari 3 permintaan per lead menjadi 1-2 hanya untuk lead yang sulit.
+  if (options.freeFirst) {
+    let first = { answer: null, citations: [], error: "", provider: "" };
+    try {
+      first = await freePanelAnswer(env, options);
+    } catch (error) {
+      console.error(
+        "free_panel_error",
+        error instanceof Error ? error.message : "unknown error",
+      );
+    }
+    const hasPerson = Boolean(clean(first.answer?.personName) || clean(first.answer?.phone));
+    if (hasPerson || !exaKey(env)) {
+      return {
+        enabled: true,
+        answer: first.answer,
+        citations: first.citations || [],
+        error: first.answer ? "" : first.error || "",
+        provider: first.provider || "",
+      };
+    }
+    const direct = await exaAnswerDirect(env, options);
+    if (direct.answer) return direct;
+    return {
+      enabled: direct.enabled || Boolean(first.provider),
+      answer: null,
+      citations: first.citations || [],
+      error: direct.error || first.error || "",
+      provider: first.provider || "",
+    };
+  }
+  const direct = await exaAnswerDirect(env, options);
+  if (direct.answer) return direct;
+  let free = { answer: null, citations: [], error: "", provider: "" };
+  try {
+    free = await freePanelAnswer(env, options);
+  } catch (error) {
+    console.error(
+      "free_panel_error",
+      error instanceof Error ? error.message : "unknown error",
+    );
+  }
+  if (free.answer) {
+    return {
+      enabled: true,
+      answer: free.answer,
+      citations: free.citations,
+      error: "",
+      provider: free.provider,
+    };
+  }
+  return {
+    enabled: direct.enabled || Boolean(free.provider),
+    answer: null,
+    citations: free.citations || [],
+    error: direct.error || free.error || "",
+    provider: free.provider || "",
+  };
+}
+
 
 function companyTokens(name) {
   return clean(name)

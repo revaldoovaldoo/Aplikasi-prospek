@@ -174,9 +174,9 @@ export default function CorporatePage({ companies, onVisitLead, onOpenCompany }:
   }, [query, city, category]);
 
   const counts = useMemo(() => {
-    const result = { hotel: 0, school: 0, company: 0 };
+    const result: Record<string, number> = {};
     for (const lead of data?.leads ?? []) {
-      if (lead.category in result) result[lead.category] += 1;
+      result[lead.category] = (result[lead.category] ?? 0) + 1;
     }
     return result;
   }, [data]);
@@ -221,6 +221,7 @@ export default function CorporatePage({ companies, onVisitLead, onOpenCompany }:
         website: next.website || item.website,
         email: next.email || item.email,
         phone: next.phone || item.phone,
+        entityPhone: next.entityPhone || item.entityPhone,
         contactName: next.contactName || item.contactName,
         contactRole: next.contactRole || item.contactRole,
         contactUrl: next.contactUrl || item.contactUrl,
@@ -497,6 +498,10 @@ export default function CorporatePage({ companies, onVisitLead, onOpenCompany }:
                 <option value="company">Perusahaan</option>
                 <option value="hotel">Hotel</option>
                 <option value="school">Sekolah</option>
+                <option value="cafe">Kafe</option>
+                <option value="university">Universitas</option>
+                <option value="travel">Travel/Biro Wisata</option>
+                <option value="tourism">Tempat Wisata</option>
               </select>
               <span className="filter-count">{filtered.length} lead</span>
             </div>

@@ -34,15 +34,17 @@ test("tick robot tanpa antrean melaporkan nol pekerjaan", async () => {
   assert.deepEqual(due, { jobs: 0, outbox: 0, screening: 0 });
 });
 
-test("antrean job dan outbox yang jatuh tempo terhitung", async () => {
+// Tick hanya butuh tanda "ada/tiada" agar tidak memindai semua baris. Angka dari
+// query dibatasi menjadi 1 bila ada pekerjaan.
+test("antrean job dan outbox yang jatuh tempo terdeteksi", async () => {
   const due = await robotDueWorkCounts(fakeCountDb({ jobs: 3, outbox: 2 }), {});
-  assert.equal(due.jobs, 3);
-  assert.equal(due.outbox, 2);
+  assert.equal(due.jobs, 1);
+  assert.equal(due.outbox, 1);
 });
 
-test("screening dihitung tanpa API key karena daftar sanksi gratis", async () => {
+test("screening terdeteksi tanpa API key karena daftar sanksi gratis", async () => {
   const ready = await robotDueWorkCounts(fakeCountDb({ screening: 5 }), {});
-  assert.equal(ready.screening, 5);
+  assert.equal(ready.screening, 1);
 });
 
 test("gagal membaca antrean membuat robot tetap berjalan", async () => {

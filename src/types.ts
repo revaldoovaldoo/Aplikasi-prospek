@@ -28,6 +28,8 @@ export interface Company {
   screeningReviewedAt?: string;
   screeningReviewedBy?: string;
   visitDate: string; // yyyy-mm-dd, "" bila belum visit
+  /** Tanggal tombol e-mail penawaran diklik. */
+  emailSentAt?: string; // yyyy-mm-dd, "" bila belum
   createdAt: string;
   /** Pembatalan di tingkat perusahaan, dipakai bila belum ada PDF penawaran. */
   lostReason?: string;
@@ -157,6 +159,8 @@ export interface Profile {
   phone: string;
   /** Alamat e-mail untuk korespondensi. */
   email: string;
+  /** Foto profil (data URL). */
+  photo?: string;
   /** PIN untuk membuka nilai komisi PO. */
   poPin?: PoPinCredential;
 }
@@ -167,6 +171,8 @@ export interface Database {
   locations: string[];
   /** Opsional agar data lama tanpa profil tetap bisa dibuka. */
   profile?: Profile;
+  /** Daftar prospek yang dihapus pengguna; Robot AI tidak boleh memunculkannya kembali. */
+  deletedProspects?: { leadId?: string; name: string; deletedAt: string }[];
 }
 
 export type SyncState = "idle" | "saving" | "saved" | "error" | "conflict";

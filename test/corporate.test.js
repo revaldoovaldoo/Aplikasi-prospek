@@ -23,6 +23,7 @@ import {
   screeningFieldsForRefresh,
   screeningFieldsForResearch,
 } from "../worker/corporate.js";
+import { deepContactLookup } from "../worker/freeSources.js";
 
 test("node OSM memakai lat/lon elemen, bukan hanya center", () => {
   const [nodeLead] = normalizeElements(
@@ -558,6 +559,9 @@ test("sanitizePicName menolak placeholder dan nama perusahaan", () => {
     "",
   );
   assert.equal(sanitizePicName("Tidak tersedia Operator Chintya Dwi Putri"), "");
+  assert.equal(sanitizePicName("Tidak ditemukan"), "");
+  assert.equal(sanitizePicName("Tidak ditemukan nama individu spesifik"), "");
+  assert.equal(sanitizePicName("Nama tidak dipublikasikan"), "");
   assert.equal(sanitizePicName("Smk Darussalam Exelensia"), "");
   assert.equal(sanitizePicName("Ibu Ratna"), "Ratna");
 });
@@ -733,4 +737,65 @@ test("sanitizePicName menolak nama yang masih memuat jabatan", () => {
     sanitizePicName("Prof. Dr. E.S. Margianti, S.E., M.M. Rektor"),
     "",
   );
+});
+
+test("pembacaan halaman kontak dalam maksimal 3 halaman per lead", async () => {
+  const requested = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url) => {
+    const target = String(url);
+    if (target.includes("generativelanguage.googleapis.com")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: '{"personName":"Budi Santoso","role":"IT Manager","phone":"081234567890","email":"","sourceUrl":""}',
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    }
+    requested.push(target);
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        `<html><body><h1>PT Contoh Nusantara</h1><p>Hubungi PIC Budi Santoso, IT Manager, nomor 0812-3456-7890. Alamat Jalan Contoh No. 1 Jakarta. Kontak resmi perusahaan ini.</p></body></html>`,
+    };
+  });
+  try {
+    const result = await deepContactLookup(
+      { GEMINI_API_KEY: "uji" },
+      "https://contoh-halaman-kontak.test",
+    );
+    assert.ok(requested.length <= 3, `jumlah halaman ${requested.length}`);
+    assert.ok(result.citations.length <= 3);
+    assert.equal(result.answer?.personName, "Budi Santoso");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("pembacaan halaman kontak tidak jalan bila LLM belum aktif", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    throw new Error("tidak boleh memanggil jaringan");
+  });
+  try {
+    const result = await deepContactLookup({}, "https://contoh-tanpa-llm.test");
+    assert.equal(calls, 0);
+    assert.equal(result.citations.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

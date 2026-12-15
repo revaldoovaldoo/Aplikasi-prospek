@@ -16,6 +16,7 @@ export function emptyDatabase(): Database {
     quotes: [],
     locations: [...DEFAULT_LOCATIONS],
     profile: { username: "", phone: "", email: "" },
+    deletedProspects: [],
   };
 }
 

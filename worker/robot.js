@@ -29,14 +29,19 @@ import {
   rowToLead,
   isPicRole,
   sanitizePicName,
+  sanitizePicRole,
   screeningHoldReason,
   screeningReviewRequired,
 } from "./corporate.js";
 import {
+  getExaSearchUsage,
+  getFreeSearchUsage,
   repairCorporateCoordinates,
   researchCorporateLead,
 } from "./research.js";
+import { freeSourcesStatus } from "./freeSources.js";
 import { openosintConfigured } from "./openosint.js";
+import { askRobotLLM, robotLlmConfigured } from "./llm.js";
 import {
   screeningConfigured,
   screenLeadSanctions,
@@ -47,10 +52,10 @@ import {
   whatsappOutreachConfigured,
 } from "./whatsapp.js";
 
-const ROBOT_INTERVAL_MS = 15 * 60 * 1000;
+const ROBOT_INTERVAL_MS = 1 * 60 * 1000;
 const ROBOT_LOCK_MS = 10 * 60 * 1000;
 // Saat tidak ada antrean, pemeliharaan (perbaikan koordinat, screening,
-// rekonsiliasi Prospek) cukup sekali sejam. Tanpa ini setiap tick 15 menit
+// rekonsiliasi Prospek) cukup sekali sejam. Tanpa ini setiap tick 1 menit
 // tetap menulis baris run dan meta meski tidak ada yang berubah.
 const ROBOT_MAINTENANCE_MS = 60 * 60 * 1000;
 // Jeda riset ulang setelah lead gagal gate. Dulu 2 jam, sehingga antrean
@@ -65,7 +70,7 @@ const RESEARCH_RETRY_MINUTES = 10;
 // lolos gate tetapi belum pernah masuk antrean. Ringkasan hasilnya disimpan di
 // corporate_meta sehingga polling status robot tidak perlu memindai ulang.
 const RECONCILE_MIN_INTERVAL_MS = 30 * 60 * 1000;
-const ROBOT_SCHEMA_VERSION = "3";
+const ROBOT_SCHEMA_VERSION = "5";
 const DEFAULT_TELEGRAM_PHONE = "+6285156590261";
 const MAX_APP_STATE_CHARS = 1_500_000;
 // Baris terakhir setiap laporan Publisher Agent 1. Pengguna memakai label ini
@@ -89,14 +94,14 @@ export const AGENT_BLUEPRINT = {
     {
       id: "finding-profile",
       name: "Finding Agent 1 · Profil Entitas",
-      role: "Membaca website resmi, alamat, kontak publik, dan sinyal operasional.",
+      role: "Membaca website resmi, alamat, kontak publik, dan sinyal operasional; LLM merangkum temuan bila tersedia.",
       provider: "Website publik (gratis)",
       tools: ["Website publik", "Penilai Kebutuhan"],
     },
     {
       id: "finding-signals",
       name: "Finding Agent 2 · Sinyal Publik",
-      role: "Mencari sinyal internet, jaringan, dan ekspansi; berbagi antrean dengan Agent 1 agar satu entitas tidak dicari dua kali.",
+      role: "Mencari sinyal internet, jaringan, dan ekspansi; LLM menyaring hasil yang benar-benar relevan; berbagi antrean dengan Agent 1 agar satu entitas tidak dicari dua kali.",
       provider: "Exa Search",
       tools: ["Exa Search", "Penilai Kebutuhan"],
     },
@@ -117,7 +122,7 @@ export const AGENT_BLUEPRINT = {
     {
       id: "clarification-verifier",
       name: "Verifier",
-      role: "Verifikasi independen: nama PIC harus cocok dengan nomor, e-mail, website, dan koordinat; konflik data dicatat.",
+      role: "Verifikasi independen: nama PIC harus cocok dengan nomor, e-mail, website, dan koordinat; LLM meninjau konflik data.",
       provider: "Exa Answer",
     },
     {
@@ -132,14 +137,14 @@ export const AGENT_BLUEPRINT = {
     {
       id: "publish-telegram",
       name: "Publisher Agent 1 · Kurir Telegram",
-      role: "Mengirim laporan tujuh baris berstatus Need to call; tepat satu kali per lead.",
+      role: "Mengirim laporan tujuh baris berstatus Need to call; tepat satu kali per lead; LLM merangkum hasil Finding dan Klarifikasi pada laporan harian.",
       provider: "Telegram Bot API (gratis)",
     },
     {
       id: "publish-prospect",
       name: "Publisher Agent 2 · Penulis Prospek",
-      role: "Menulis lead yang sama ke daftar Prospek; isi dan jumlahnya harus sama dengan Kurir Telegram.",
-      provider: "D1 / data aplikasi",
+      role: "Menulis lead yang sama ke daftar Prospek; isi dan jumlahnya harus sama dengan Kurir Telegram; LLM menyusun ringkasan laporan tim.",
+      provider: "D1 / data aplikasi + LLM",
     },
   ],
 };
@@ -268,6 +273,16 @@ const ROBOT_SCHEMA_SQL = [
   )`,
   `CREATE INDEX IF NOT EXISTS corporate_robot_jobs_due
     ON corporate_robot_jobs (stage, next_run_at)`,
+  // Pemeriksaan "ada pekerjaan?" dan hitungan status memakai dua indeks ini.
+  // Tanpa indeks, satu tick memindai seluruh tabel dan menghabiskan kuota baca.
+  `CREATE INDEX IF NOT EXISTS corporate_robot_jobs_status
+    ON corporate_robot_jobs (status, next_run_at)`,
+  // Daftar tim di panel mengurutkan need_score lalu updated_at per stage.
+  // Tanpa indeks ini, satu panggilan status memindai seluruh tabel job.
+  `CREATE INDEX IF NOT EXISTS corporate_robot_jobs_team
+    ON corporate_robot_jobs (stage, need_score DESC, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS corporate_leads_screening
+    ON corporate_leads (screening_status, screening_reviewed_at)`,
   `CREATE TABLE IF NOT EXISTS app_state (
     user_id TEXT PRIMARY KEY,
     payload TEXT NOT NULL,
@@ -430,6 +445,10 @@ const STATS_CACHE_TTL_MS = 5 * 60 * 1000;
 const SCREENING_STATS_TTL_MS = 10 * 60 * 1000;
 const STATS_CACHE_KEY = "robot_stats_cache";
 const SCREENING_STATS_CACHE_KEY = "robot_screening_stats_cache";
+const STATS_SHARED_KEY = "robot_stats_shared";
+const SCREENING_STATS_SHARED_KEY = "robot_screening_stats_shared";
+const STATS_SHARED_TTL_MS = 15 * 60 * 1000;
+const SCREENING_STATS_SHARED_TTL_MS = 15 * 60 * 1000;
 const ENSURE_JOBS_MARKER_KEY = "robot_jobs_ensured_at";
 
 const runtimeCache = new WeakMap();
@@ -461,6 +480,45 @@ async function writeCachedJson(db, key, value) {
 }
 
 /**
+ * Cache ringkasan lintas isolate. Cache memori saja tidak cukup: binding D1
+ * berbeda tiap request, jadi isolate dingin selalu memindai ulang semua lead
+ * dan job. Salinan di corporate_meta dibaca sebagai satu baris.
+ */
+async function readSharedJson(db, key, ttlMs) {
+  const memoryKey = `shared:${key}`;
+  const hit = await readCachedJson(db, memoryKey, ttlMs);
+  if (hit) return hit;
+  try {
+    const row = await db
+      .prepare("SELECT value FROM corporate_meta WHERE key = ?")
+      .bind(key)
+      .first();
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value);
+    if (!parsed || typeof parsed.at !== "number") return null;
+    if (Date.now() - parsed.at >= ttlMs) return null;
+    await writeCachedJson(db, memoryKey, parsed.value);
+    return parsed.value;
+  } catch {
+    return null;
+  }
+}
+
+async function writeSharedJson(db, key, value) {
+  await writeCachedJson(db, `shared:${key}`, value);
+  try {
+    await db
+      .prepare(
+        "INSERT INTO corporate_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .bind(key, JSON.stringify({ at: Date.now(), value }))
+      .run();
+  } catch {
+    /* cache opsional: ringkasan tetap benar walau penulisan gagal */
+  }
+}
+
+/**
  * Jadwal pemeliharaan lintas isolate. Cache memori dipakai dulu; bila kosong,
  * satu baris meta dibaca. Ini menggantikan cache memori saja, karena binding D1
  * dapat berbeda tiap request sehingga cache lama selalu meleset dan query
@@ -486,15 +544,25 @@ async function maintenanceDue(db, key, ttlMs) {
 export async function robotDueWorkCounts(db, env = {}) {
   const now = nowIso();
   try {
+    // Tick hanya perlu tahu apakah ada pekerjaan, bukan berapa banyak. COUNT(*)
+    // membaca semua baris pada setiap tick (1.440 kali sehari). SELECT ... LIMIT 1
+    // berhenti di baris pertama dan memakai indeks, jadi biayanya beberapa baris.
+    // Antrean dihitung dari stage yang masih berjalan, bukan dari status.
+    // Job Klarifikasi yang gagal sementara berstatus `needs_validation` dan
+    // tetap punya next_run_at; dulu status itu tidak dihitung, sehingga tick
+    // mengira antrean kosong lalu berhenti total (laporan Publisher mati).
     const jobs = await db
       .prepare(
-        "SELECT COUNT(*) AS total FROM corporate_robot_jobs WHERE status IN ('queued', 'ready_to_publish') AND (next_run_at = '' OR next_run_at <= ?)",
+        `SELECT 1 AS total FROM corporate_robot_jobs
+         WHERE stage IN ('finding', 'clarification', 'publish_telegram', 'publish_prospect', 'publish')
+           AND (next_run_at = '' OR next_run_at <= ?)
+         LIMIT 1`,
       )
       .bind(now)
       .first();
     const outbox = await db
       .prepare(
-        "SELECT COUNT(*) AS total FROM corporate_telegram_outbox WHERE status IN ('pending', 'failed') AND (next_attempt_at = '' OR next_attempt_at <= ?)",
+        "SELECT 1 AS total FROM corporate_telegram_outbox WHERE status IN ('pending', 'failed') AND (next_attempt_at = '' OR next_attempt_at <= ?) LIMIT 1",
       )
       .bind(now)
       .first();
@@ -502,14 +570,14 @@ export async function robotDueWorkCounts(db, env = {}) {
     // diperiksa selalu dihitung sebagai pekerjaan yang siap dijalankan.
     const screeningRow = await db
       .prepare(
-        "SELECT COUNT(*) AS total FROM corporate_leads WHERE screening_status IN ('', 'disabled', 'error') AND screening_reviewed_at = ''",
+        "SELECT 1 AS total FROM corporate_leads WHERE screening_status IN ('', 'disabled', 'error') AND screening_reviewed_at = '' LIMIT 1",
       )
       .first();
-    const screening = Number(screeningRow?.total || 0);
+    const ready = (row) => (Number(row?.total || 0) > 0 ? 1 : 0);
     return {
-      jobs: Number(jobs?.total || 0),
-      outbox: Number(outbox?.total || 0),
-      screening,
+      jobs: ready(jobs),
+      outbox: ready(outbox),
+      screening: ready(screeningRow),
     };
   } catch {
     // Gagal membaca antrean tidak boleh mematikan robot: anggap ada kerja.
@@ -832,7 +900,15 @@ export function findingSearchQueries(lead = {}) {
       ? `${base} ("meeting room" OR ballroom OR "wifi hotel" OR "property management system" OR "renovasi kamar")`
       : lead.category === "school"
         ? `${base} ("lab komputer" OR CBT OR "ujian online" OR "wifi sekolah" OR "smart school" OR e-learning)`
-        : `${base} (kantor cabang OR pabrik OR gudang OR server OR "network upgrade")`;
+        : lead.category === "university"
+          ? `${base} ("wifi kampus" OR "jaringan kampus" OR LMS OR "e-learning" OR "lab komputer")`
+          : lead.category === "cafe"
+            ? `${base} ("wifi" OR hotspot OR "co-working" OR "internet kafe" OR "coffee shop")`
+            : lead.category === "travel"
+              ? `${base} ("booking online" OR "website travel" OR "kantor travel" OR "biro wisata")`
+              : lead.category === "tourism"
+                ? `${base} ("wifi tamu" OR hotspot OR "ticketing online" OR "reservasi online")`
+                : `${base} (kantor cabang OR pabrik OR gudang OR server OR "network upgrade")`;
   return [
     `${base} (upgrade OR peningkatan OR pengadaan OR modernisasi) (wifi OR internet OR jaringan OR bandwidth OR "access point")`,
     `${base} (lowongan OR karir OR hiring) (IT OR network OR teknisi OR helpdesk)`,
@@ -909,7 +985,18 @@ async function runFindingSignalAgent(lead, env = {}, options = {}) {
 
 /** Agen Finding 3: hanya menilai hasil dua agen sebelumnya; tidak mengambil data baru. */
 export function runFindingQualifierAgent(lead, profile, signal) {
-  const base = lead.category === "hotel" ? 34 : lead.category === "school" ? 36 : 22;
+  const base =
+    lead.category === "hotel"
+      ? 34
+      : lead.category === "school" || lead.category === "university"
+        ? 36
+        : lead.category === "tourism"
+          ? 30
+          : lead.category === "cafe"
+            ? 28
+            : lead.category === "travel"
+              ? 24
+              : 22;
   const evidence = [];
   const seen = new Set();
   let strongCount = 0;
@@ -975,6 +1062,40 @@ export async function assessNeed(lead, env = {}, options = {}) {
   const qualifier = runFindingQualifierAgent(lead, profile, signal);
   const agentResults = [profile, signal, qualifier];
 
+  // Langkah sintesis LLM (opsional). Tidak mengubah skor/qualified yang
+  // ditentukan aturan, tetapi menambah ringkasan dan bukti dari LLM agar tim
+  // Finding semakin pintar dalam menilai kebutuhan nyata.
+  let llmSummary = "";
+  if (robotLlmConfigured(env)) {
+    const llm = await askRobotLLM(env, {
+      system:
+        "Anda adalah Finding Agent (Penilai Kebutuhan) untuk robot prospek ISP ASNET. Jawab 1-2 kalimat dalam Bahasa Indonesia. Jangan mengarang data yang tidak ada; bila bukti tidak cukup, katakan belum terbukti.",
+      user: [
+        `Entitas: ${clean(lead.name)} (${clean(lead.category) || "perusahaan"}) di ${[
+          lead.area,
+          lead.city,
+        ]
+          .filter(Boolean)
+          .join(", ")}.`,
+        `Teks website: ${clean(profile.text || "").slice(0, 1400)}`,
+        `Hasil pencarian: ${(signal.results || [])
+          .map((item) => clean(item.text))
+          .join(" ")
+          .slice(0, 1400)}`,
+        `Skor aturan: ${qualifier.score}/100 (${qualifier.label}); kuat=${qualifier.strongCount}.`,
+        "Apakah ada kebutuhan internet/jaringan yang nyata? Sebutkan bukti utama.",
+      ].join("\n"),
+    });
+    if (llm.ok) {
+      llmSummary = llm.text;
+      qualifier.summary = `${qualifier.summary} LLM: ${llm.text.slice(0, 150)}`;
+      qualifier.evidence = [
+        ...(qualifier.evidence || []),
+        `LLM (${llm.provider}): ${llm.text}`,
+      ].slice(0, 6);
+    }
+  }
+
   return {
     score: qualifier.score,
     label: qualifier.label,
@@ -982,6 +1103,7 @@ export async function assessNeed(lead, env = {}, options = {}) {
     qualified: qualifier.qualified,
     exaEnabled: signal.status !== "disabled",
     exaError: signal.error || "",
+    llmSummary,
     agents: agentResults.map((agent) => ({
       id: agent.id,
       name: agent.name,
@@ -1024,7 +1146,13 @@ function escapeHtml(value) {
 }
 
 function categoryLabel(category) {
-  return category === "hotel" ? "Hotel" : category === "school" ? "Sekolah" : "Perusahaan";
+  if (category === "hotel") return "Hotel";
+  if (category === "school") return "Sekolah";
+  if (category === "cafe") return "Kafe";
+  if (category === "university") return "Universitas";
+  if (category === "travel") return "Travel/Biro Wisata";
+  if (category === "tourism") return "Tempat Wisata";
+  return "Perusahaan";
 }
 
 function telegramConfig(env, settings) {
@@ -1605,24 +1733,38 @@ async function flushTelegramOutbox(db, env, settings, limit = 2, onlyId = "") {
   return { checked: (rows.results ?? []).length, sent, items };
 }
 
+/** Nomor HP perusahaan (bukan nomor PIC) yang boleh dicantumkan bila PIC belum ada. */
+function companyMobilePhone(lead) {
+  for (const value of [lead.entityPhone, lead.phone]) {
+    const text = clean(value);
+    if (text && isMobilePhone(text)) return text;
+  }
+  return "";
+}
+
 function contactReadyForPublish(lead) {
-  // Empat syarat pemilik: nama PIC, nomor PIC, halaman bukti, dan koordinat
-  // entitas. Bila ringkasan bukti teks ada, nama dan nomor harus cocok dengan
-  // ringkasan itu; bila tidak ada, halaman bukti PIC (contact_url) yang dicatat
-  // robot sudah cukup.
-  const phoneProven = hasBoundPicPhoneEvidence(lead)
-    ? picEvidenceMatchesLead(lead)
-    : Boolean(picProofPage(lead));
-  return Boolean(
-    sanitizePicName(lead.contactName) &&
-      isPicRole(lead.contactRole) &&
-      // Nomor PIC harus seluler, bukan nomor kantor/CS.
-      validPicPhone(lead.phone) &&
+  // Syarat ketat: nama PIC nyata (bukan "Tidak ditemukan"), jabatan bukan
+  // resepsionis/CS, koordinat entitas, dan nomor HP. Nomor PIC hanya sah bila
+  // terikat ke nama PIC pada satu halaman bukti. Bila nomor PIC tidak ada,
+  // nomor HP perusahaan boleh dicantumkan dan diberi label "HP perusahaan".
+  const rawRole = clean(lead.contactRole);
+  const roleOk = !rawRole || (Boolean(sanitizePicRole(rawRole)) && isPicRole(rawRole));
+  const nameOk = Boolean(sanitizePicName(lead.contactName)) && roleOk;
+  const picPhoneBound = Boolean(
+    validPicPhone(lead.phone) &&
       isMobilePhone(lead.phone) &&
-      // E-mail PIC diutamakan. Bila sumber publik hanya punya e-mail
-      // perusahaan (info@/admin@), alamat itu diterima dan diberi label.
-      (picEmailReady(lead) || companyEmailReady(lead)) &&
-      phoneProven &&
+      hasBoundPicPhoneEvidence(lead) &&
+      picEvidenceMatchesLead(lead),
+  );
+  const companyMobile = companyMobilePhone(lead);
+  const companyPhoneProven = Boolean(
+    companyMobile && (Boolean(picProofPage(lead)) || Boolean(clean(lead.website))),
+  );
+  return Boolean(
+    nameOk &&
+      (picPhoneBound || companyPhoneProven) &&
+      // E-mail tidak menahan pengiriman: baris e-mail diisi placeholder atau
+      // label "e-mail perusahaan" bila yang ada hanya alamat umum.
       coordinateReadyForPublish(lead),
   );
 }
@@ -1675,12 +1817,16 @@ export function buildTelegramMessage(lead) {
   const role = clean(lead.contactRole);
   // Nomor PIC adalah seluler yang bisa dihubungi langsung. Nomor entitas
   // (kantor/sekolah/hotel) ikut ditampilkan pada baris yang sama.
-  const picNumber = formatPicPhones(lead.phone, 2);
-  const entityNumber = clean(lead.entityPhone);
+  const picBound = Boolean(
+    hasBoundPicPhoneEvidence(lead) && picEvidenceMatchesLead(lead),
+  );
+  const picNumber = picBound ? formatPicPhones(lead.phone, 2) : "";
+  const entityNumber =
+    clean(lead.entityPhone) || (!picBound ? formatPicPhones(lead.phone, 2) : "");
   const phoneLabel = [
     picNumber || TELEGRAM_PLACEHOLDER,
     entityNumber && !picNumber.includes(entityNumber)
-      ? `kantor ${entityNumber}`
+      ? `HP perusahaan ${entityNumber}`
       : "",
   ]
     .filter(Boolean)
@@ -1858,16 +2004,19 @@ function wibDateLabel(date) {
  * sudah dipakai Kurir Telegram, jadi pemilik tidak perlu membuka aplikasi untuk
  * melihat hasil kerja robot.
  */
-export async function maybeSendDailyPublisherReport(db, env, settings) {
+export async function maybeSendDailyPublisherReport(db, env, settings, options = {}) {
   const config = telegramConfig(env, settings);
   if (!config.configured) {
     return { sent: false, reason: "Telegram belum dikonfigurasi." };
   }
-  const last = await readMeta(db, DAILY_REPORT_KEY).catch(() => "");
-  if (last) {
-    const age = Date.now() - Date.parse(last);
-    if (Number.isFinite(age) && age >= 0 && age < DAILY_REPORT_INTERVAL_MS) {
-      return { sent: false, reason: "Laporan berikutnya belum jatuh tempo." };
+  const force = Boolean(options?.force);
+  if (!force) {
+    const last = await readMeta(db, DAILY_REPORT_KEY).catch(() => "");
+    if (last) {
+      const age = Date.now() - Date.parse(last);
+      if (Number.isFinite(age) && age >= 0 && age < DAILY_REPORT_INTERVAL_MS) {
+        return { sent: false, reason: "Laporan berikutnya belum jatuh tempo." };
+      }
     }
   }
   const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
@@ -1930,6 +2079,45 @@ export async function maybeSendDailyPublisherReport(db, env, settings) {
       robotProspects = 0;
     }
   }
+  // Ringkasan LLM (Tim Publish) atas pekerjaan Tim Finding dan Tim Klarifikasi.
+  // Opsional: bila kunci LLM tidak diset, laporan tetap dikirim tanpa ringkasan.
+  let llmSummary = "";
+  if (robotLlmConfigured(env)) {
+    let recentNames = "";
+    try {
+      const recent = await db
+        .prepare(
+          `SELECT l.name, l.city, j.need_label
+           FROM corporate_robot_jobs j
+           JOIN corporate_leads l ON l.id = j.lead_id
+           WHERE j.published_at <> '' AND j.published_at >= ?
+           ORDER BY j.published_at DESC
+           LIMIT 8`,
+        )
+        .bind(cutoff)
+        .all();
+      recentNames = (recent.results ?? [])
+        .map((row) => `${clean(row.name)} (${clean(row.city)})${row.need_label ? ` — ${clean(row.need_label)}` : ""}`)
+        .join("; ");
+    } catch {
+      recentNames = "";
+    }
+    const llm = await askRobotLLM(env, {
+      system:
+        "Anda adalah AI Leader atas Tim Finding, Klarifikasi, dan Publish robot ISP ASNET. Buat ringkasan singkat 2-3 kalimat dalam Bahasa Indonesia tentang pekerjaan 24 jam terakhir berdasarkan data yang diberikan. Jangan mengarang data; bila belum ada lead terbit, katakan demikian.",
+      user: [
+        `Telegram terkirim 24 jam: ${Number(sentDay?.total || 0)}.`,
+        `Prospek baru 24 jam: ${Number(publishDay?.total || 0)}.`,
+        `Antrean Publish: ${Number(queues?.publish || 0)}; Klarifikasi: ${Number(queues?.clarification || 0)}; Finding: ${Number(queues?.finding || 0)}.`,
+        `Pesan menunggu kirim: ${pending}; perlu ditinjau: ${needsReview}.`,
+        `Total Prospek robot: ${robotProspects}; total selesai publish: ${Number(publishTotal?.total || 0)}.`,
+        `Lead terbit terbaru: ${recentNames || "belum ada"}.`,
+      ].join(" "),
+      maxTokens: 240,
+    });
+    if (llm.ok) llmSummary = llm.text;
+  }
+
   const lines = [
     "Laporan Harian Tim Publisher",
     `Tanggal : ${wibDateLabel(new Date())} (WIB)`,
@@ -1943,8 +2131,11 @@ export async function maybeSendDailyPublisherReport(db, env, settings) {
     `Total terkirim : ${Number(sentTotal?.total || 0)}`,
     `Total Prospek robot : ${robotProspects}`,
     `Total selesai publish : ${Number(publishTotal?.total || 0)}`,
-    "Robot berjalan otomatis 24 jam. Laporan berikutnya besok.",
   ];
+  if (llmSummary) {
+    lines.push("", `Ringkasan AI Leader: ${llmSummary}`);
+  }
+  lines.push("Robot berjalan otomatis 24 jam. Laporan berikutnya besok.");
   const sent = await sendTelegram(env, settings, lines.join("\n"), {
     parseMode: "plain",
   });
@@ -2108,6 +2299,38 @@ async function readProspectCompanies(db, ownerId) {
   }
 }
 
+/** Kunci prospek yang dihapus pengguna: id lead dan nama yang dinormalisasi. */
+async function readDeletedProspectKeys(db, ownerId) {
+  const keys = { leadIds: new Set(), names: new Set() };
+  if (!ownerId) return keys;
+  const row = await db
+    .prepare("SELECT payload FROM app_state WHERE user_id = ?")
+    .bind(ownerId)
+    .first();
+  if (!row?.payload) return keys;
+  try {
+    const data = JSON.parse(row.payload);
+    const list = Array.isArray(data?.deletedProspects) ? data.deletedProspects : [];
+    for (const item of list) {
+      const leadId = clean(item?.leadId);
+      if (leadId) keys.leadIds.add(leadId);
+      const name = normalizeCompanyName(item?.name || "");
+      if (name) keys.names.add(name);
+    }
+  } catch {
+    // Abaikan data rusak; blacklist kosong lebih aman daripada memblokir semua.
+  }
+  return keys;
+}
+
+function isDeletedProspect(keys, lead) {
+  const leadId = clean(lead?.id || lead?.lead_id);
+  if (leadId && keys.leadIds.has(leadId)) return true;
+  const name = normalizeCompanyName(lead?.name || "");
+  if (name && keys.names.has(name)) return true;
+  return false;
+}
+
 /**
  * Audit read-only: bandingkan pesan Telegram yang sudah terkirim dengan
  * Prospek yang benar-benar tersimpan. Hasilnya juga dipakai untuk menjelaskan
@@ -2164,6 +2387,7 @@ export async function auditTelegramProspects(db, ownerId, preloadedCompanies) {
     preloadedCompanies === undefined
       ? await readProspectCompanies(db, ownerId)
       : preloadedCompanies;
+  const deletedKeys = await readDeletedProspectKeys(db, ownerId);
   if (!companies) {
     return {
       telegramSent: sent.length,
@@ -2194,6 +2418,7 @@ export async function auditTelegramProspects(db, ownerId, preloadedCompanies) {
   for (const row of sent) {
     const leadId = clean(row.lead_id);
     const name = clean(row.name);
+    if (isDeletedProspect(deletedKeys, auditRowToLead(row))) continue;
     const matched =
       (leadId && bySource.get(leadId)) ||
       (name && byName.get(normalizeCompanyName(name)));
@@ -2404,6 +2629,7 @@ export async function restorePublishedProspects(db, ownerId, limit = 5) {
     };
   }
   const companies = (await readProspectCompanies(db, ownerId)) ?? [];
+  const deletedKeys = await readDeletedProspectKeys(db, ownerId);
   const present = new Set(
     companies.map((company) => clean(company?.sourceLeadId)).filter(Boolean),
   );
@@ -2415,6 +2641,7 @@ export async function restorePublishedProspects(db, ownerId, limit = 5) {
     const lead = auditRowToLead(row);
     const leadId = clean(lead.id);
     if (!leadId) continue;
+    if (isDeletedProspect(deletedKeys, lead)) continue;
     checked += 1;
     if (present.has(leadId)) continue;
     const result = await enqueuePublish(() =>
@@ -2543,6 +2770,10 @@ export async function reconcileTelegramProspects(db, ownerId, options = {}) {
  */
 export async function publishLeadToProspect(db, ownerId, lead, options = {}) {
   if (!ownerId) return { added: false, reason: "Pemilik robot belum ditentukan." };
+  const deletedKeys = await readDeletedProspectKeys(db, ownerId);
+  if (isDeletedProspect(deletedKeys, lead)) {
+    return { added: false, reason: "Prospek dihapus oleh pengguna." };
+  }
   // `restore` hanya dipakai untuk menyusun ulang record yang sudah pernah
   // diterbitkan Publish Agent 2 lalu hilang. Gate identitas tetap berlaku
   // untuk semua lead baru.
@@ -2830,6 +3061,25 @@ export async function sendPublishTelegram(db, row, env, settings, lead) {
 
 async function advanceJob(db, row, env, settings, ownerId) {
   let lead = rowToLead(row);
+  // Prospek yang dihapus pengguna tidak boleh diproses ulang oleh Robot AI.
+  const deletedKeys = await readDeletedProspectKeys(db, ownerId);
+  if (isDeletedProspect(deletedKeys, lead)) {
+    const now = nowIso();
+    await updateJob(db, lead.id, {
+      stage: "done",
+      status: "deleted_by_user",
+      last_error: "Dihapus oleh pengguna; tidak akan diproses ulang.",
+      next_run_at: "",
+      updated_at: now,
+    }).catch(() => undefined);
+    return {
+      found: false,
+      published: 0,
+      prospectAdded: 0,
+      notified: 0,
+      job: await readJob(db, lead.id).catch(() => null),
+    };
+  }
   let stage = row.stage || "finding";
   // Job lama dari sebelum pemisahan stage Publish.
   if (stage === "publish") stage = "publish_telegram";
@@ -3138,9 +3388,20 @@ async function advanceJob(db, row, env, settings, ownerId) {
   };
 }
 
-export async function readStats(db) {
+export async function readStats(db, options = {}) {
   const cached = await readCachedJson(db, STATS_CACHE_KEY, STATS_CACHE_TTL_MS);
   if (cached) return cached;
+  // Ringkasan ini dipakai panel dan laporan. Query di bawah memindai seluruh
+  // job dan lead, jadi hasilnya disimpan 15 menit dan dipakai bersama isolate.
+  // Snapshot AI Leader bersifat baca saja, jadi ia melewati cache bersama.
+  const share = options?.share !== false;
+  if (share) {
+    const shared = await readSharedJson(db, STATS_SHARED_KEY, STATS_SHARED_TTL_MS);
+    if (shared) {
+      await writeCachedJson(db, STATS_CACHE_KEY, shared);
+      return shared;
+    }
+  }
   const stageRows = await db
     .prepare(
       `SELECT j.stage, COUNT(*) AS total
@@ -3199,6 +3460,7 @@ export async function readStats(db) {
     .first();
   stats.searches = Number(searches?.total || 0);
   await writeCachedJson(db, STATS_CACHE_KEY, stats);
+  if (share) await writeSharedJson(db, STATS_SHARED_KEY, stats);
   return stats;
 }
 
@@ -3658,6 +3920,15 @@ async function readScreeningStats(db) {
     SCREENING_STATS_TTL_MS,
   );
   if (cached) return cached;
+  const shared = await readSharedJson(
+    db,
+    SCREENING_STATS_SHARED_KEY,
+    SCREENING_STATS_SHARED_TTL_MS,
+  );
+  if (shared) {
+    await writeCachedJson(db, SCREENING_STATS_CACHE_KEY, shared);
+    return shared;
+  }
   const row = await db
     .prepare(
       `SELECT
@@ -3682,6 +3953,7 @@ async function readScreeningStats(db) {
     total: Number(row?.total || 0),
   };
   await writeCachedJson(db, SCREENING_STATS_CACHE_KEY, stats);
+  await writeSharedJson(db, SCREENING_STATS_SHARED_KEY, stats);
   return stats;
 }
 
@@ -3821,19 +4093,34 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     ["clarification", "paused"],
     ["publish", "publish_telegram", "publish_prospect"],
   ];
+  // Satu query per stage memakai indeks (stage, need_score, updated_at),
+  // lalu digabung dan diurutkan di memori. IN (...) dengan ORDER BY global
+  // membuat SQLite memindai seluruh tabel setiap kali panel memuat status.
   const teamRows = await Promise.all(
     teamStages.map(async (stages) => {
-      const placeholders = stages.map(() => "?").join(", ");
-      const result = await db
-        .prepare(
-          `${JOB_SELECT}
-           WHERE j.stage IN (${placeholders})
-           ORDER BY j.need_score DESC, j.updated_at DESC
-           LIMIT 6`,
+      const perStage = await Promise.all(
+        stages.map(async (stage) => {
+          const result = await db
+            .prepare(
+              `${JOB_SELECT}
+               WHERE j.stage = ?
+               ORDER BY j.need_score DESC, j.updated_at DESC
+               LIMIT 6`,
+            )
+            .bind(stage)
+            .all();
+          return result.results ?? [];
+        }),
+      );
+      return perStage
+        .flat()
+        .sort(
+          (a, b) =>
+            Number(b.need_score || 0) - Number(a.need_score || 0) ||
+            String(b.job_updated_at || "").localeCompare(String(a.job_updated_at || "")),
         )
-        .bind(...stages)
-        .all();
-      return (result.results ?? []).map(rowToJob);
+        .slice(0, 6)
+        .map(rowToJob);
     }),
   );
   const jobs = teamRows.flat();
@@ -3848,6 +4135,10 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
       ? new Date(Date.parse(lastRunAt) + ROBOT_INTERVAL_MS).toISOString()
       : "";
   const config = telegramConfig(env, settings);
+  const exaQuotaAt = await readMeta(db, "exa_quota_at").catch(() => "");
+  const exaQuotaBlockedAt = Number.isFinite(Date.parse(exaQuotaAt))
+    ? Date.parse(exaQuotaAt)
+    : 0;
   const notes = [];
   if (!env.EXA_API_KEY) {
     notes.push(
@@ -3874,6 +4165,9 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
       `${screeningStats.pendingReview} lead menunggu konfirmasi review sanksi sebelum Publish. Buka detail lead di Robot AI untuk mengonfirmasi.`,
     );
   }
+  notes.push(
+    "Exa dibatasi 40 pencarian per hari dan otomatis berhenti 24 jam setelah kuota habis. Sumber gratis (Serper, Tavily, Firecrawl, OpenStreetMap) dipakai lebih dulu, jadi kredit Exa bertahan lama tanpa membayar.",
+  );
   notes.push(
     "Scheduler 24/7 memakai GitHub Actions OIDC; tidak perlu repository secret tambahan.",
   );
@@ -3923,6 +4217,15 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     whatsappConfigured: whatsappOutreachConfigured(env),
     whatsappOutbox,
     exaConfigured: Boolean(env.EXA_API_KEY),
+    // Kunci Exa ada, tetapi kuotanya bisa habis (HTTP 402). Panel mencatat waktu
+    // kejadiannya supaya status tidak menulis "aktif" tanpa peringatan.
+    exaQuotaBlocked: exaQuotaBlockedAt ? Date.now() - exaQuotaBlockedAt < 24 * 60 * 60 * 1000 : false,
+    // Sumber riset gratis yang aktif sekarang, plus pemakaian kuota hari ini.
+    freeSources: { ...freeSourcesStatus(env), ...(await getFreeSearchUsage(db)) },
+    // Jatah Exa hari ini. Exa dibatasi 40 pencarian/hari dan tidak dipanggil
+    // sama sekali selama 24 jam setelah kuota habis, supaya kredit gratis
+    // tidak habis dalam satu malam.
+    exaBudget: await getExaSearchUsage(db),
     openosintConfigured: openosintConfigured(env),
     screeningConfigured: screeningConfigured(env),
     screeningStats,
@@ -4364,28 +4667,53 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       selectedLeadIds.length > 0
         ? "j.stage IN ('finding', 'clarification', 'publish', 'publish_telegram', 'publish_prospect')"
         : "j.stage IN ('finding', 'clarification')";
-    const rows = await db
-      .prepare(
-        `${JOB_SELECT}
-         WHERE ${selectedClause}
-           AND ${stageClause}
-         ORDER BY
-           CASE j.stage
-             WHEN 'publish' THEN 0
-             WHEN 'publish_telegram' THEN 0
-             WHEN 'publish_prospect' THEN 1
-             WHEN 'clarification' THEN 2
-             ELSE 3
-           END,
-           j.need_score DESC,
-           j.updated_at ASC
-         LIMIT ?`,
-      )
-      .bind(
-        ...(selectedLeadIds.length > 0 ? selectedLeadIds : [nowIso()]),
-        effectiveLimit,
-      )
-      .all();
+    // Satu tick hanya memproses satu lead. Agar Finding dan Klarifikasi sama-sama
+    // dapat giliran, stage yang didahulukan bergantian tiap tick. Tanpa ini
+    // antrean yang lebih tua (Finding) menahan Klarifikasi berjam-jam, sehingga
+    // tidak ada lead baru yang sampai ke Publish.
+    let preferredStage = "finding";
+    if (selectedLeadIds.length === 0) {
+      const lastTurn = await readMeta(db, "robot_stage_turn").catch(() => "");
+      preferredStage = lastTurn === "finding" ? "clarification" : "finding";
+      await writeMeta(db, "robot_stage_turn", preferredStage).catch(() => undefined);
+    }
+    // Urutan lama memakai CASE di ORDER BY, sehingga SQLite memindai seluruh
+    // tabel job (2.200+ baris baca) di setiap tick. Sekarang tiap stage dicari
+    // lewat indeks (stage, next_run_at): satu tick hanya membaca beberapa baris.
+    let rows;
+    if (selectedLeadIds.length > 0) {
+      rows = await db
+        .prepare(
+          `${JOB_SELECT}
+           WHERE ${selectedClause}
+             AND ${stageClause}
+           ORDER BY j.next_run_at ASC, j.need_score DESC, j.updated_at ASC
+           LIMIT ?`,
+        )
+        .bind(...selectedLeadIds, effectiveLimit)
+        .all();
+    } else {
+      const picked = [];
+      const stages = [
+        preferredStage,
+        preferredStage === "finding" ? "clarification" : "finding",
+      ];
+      for (const stage of stages) {
+        if (picked.length >= effectiveLimit) break;
+        const attempt = await db
+          .prepare(
+            `${JOB_SELECT}
+             WHERE j.next_run_at <= ?
+               AND j.stage = ?
+             ORDER BY j.next_run_at ASC, j.need_score DESC, j.updated_at ASC
+             LIMIT ?`,
+          )
+          .bind(nowIso(), stage, effectiveLimit - picked.length)
+          .all();
+        picked.push(...(attempt.results ?? []));
+      }
+      rows = { results: picked };
+    }
 
     const processRow = async (row) => {
       checked += 1;
@@ -4505,14 +4833,24 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       await writeMeta(db, "robot_last_maintenance", finishedAt).catch(() => undefined);
     }
 
-    const remainingRow = await db
-      .prepare(
-        `SELECT COUNT(*) AS total
-         FROM corporate_robot_jobs j
-         JOIN corporate_leads l ON l.id = j.lead_id
-         WHERE j.stage IN ('finding', 'clarification', 'publish', 'publish_telegram', 'publish_prospect')`,
-      )
-      .first();
+    // Hitungan sisa antrean memindai semua job tiap tick. Simpan 3 menit di
+    // cache bersama supaya tick berikutnya hanya membaca satu baris meta.
+    let remainingRow = await readSharedJson(db, "robot_remaining_v1", 3 * 60 * 1000);
+    if (!remainingRow) {
+      remainingRow = await db
+        .prepare(
+          `SELECT COUNT(*) AS total
+           FROM corporate_robot_jobs j
+           JOIN corporate_leads l ON l.id = j.lead_id
+           WHERE j.stage IN ('finding', 'clarification', 'publish', 'publish_telegram', 'publish_prospect')`,
+        )
+        .first();
+      await writeSharedJson(
+        db,
+        "robot_remaining_v1",
+        { total: Number(remainingRow?.total || 0) },
+      ).catch(() => undefined);
+    }
 
     return {
       skipped: false,

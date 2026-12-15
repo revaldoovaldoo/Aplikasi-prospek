@@ -31,6 +31,7 @@ export default function CompanyDialog({
     location: locations[0] ?? "",
     email: "",
     picPhone: "",
+    contactName: "",
     website: "",
     visitDate: todayISO(),
   });
@@ -50,6 +51,7 @@ export default function CompanyDialog({
             location: initial.location,
             email: initial.email,
             picPhone: initial.picPhone,
+            contactName: initial.contactName ?? "",
             website: initial.website ?? "",
             visitDate: initial.visitDate,
           }
@@ -58,6 +60,7 @@ export default function CompanyDialog({
             location: locations[0] ?? "",
             email: "",
             picPhone: "",
+            contactName: "",
             website: "",
             visitDate: todayISO(),
           },
@@ -126,6 +129,7 @@ export default function CompanyDialog({
       location: form.location,
       email: form.email.trim(),
       picPhone: form.picPhone.trim(),
+      contactName: (form.contactName ?? "").trim(),
       website: website && !/^https?:\/\//i.test(website) ? `https://${website}` : website,
       visitDate: form.visitDate,
       ...(coordinate && coordinateConfirmed
@@ -243,6 +247,19 @@ export default function CompanyDialog({
             value={form.email}
             placeholder="nama@perusahaan.com"
             onChange={(e) => update("email", e.target.value)}
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="company-pic">
+            PIC <span className="optional">(opsional)</span>
+          </label>
+          <input
+            id="company-pic"
+            type="text"
+            value={form.contactName ?? ""}
+            placeholder="Nama PIC"
+            onChange={(e) => update("contactName", e.target.value)}
           />
         </div>
 

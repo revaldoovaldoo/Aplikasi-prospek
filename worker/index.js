@@ -1,4 +1,5 @@
 import { createFreebuffAuth, isSameOriginRequest } from "@freebuff/auth";
+import asnetLogo from "../src/assets/asnet-logo.png";
 import corporateSeed from "./corporate-seed.json";
 import {
   corporateLeadMissing,
@@ -15,8 +16,13 @@ import {
 } from "./research.js";
 import { verifyGithubOidc } from "./github-oidc.js";
 import {
+  askLeaderModel,
+  appendLeaderMemory,
+  buildLeaderReply,
   ensureTelegramWebhook,
+  executeLeaderCommand,
   handleTelegramLeaderWebhook,
+  readLeaderSnapshot,
 } from "./leader.js";
 import {
   getWhatsAppStatus,
@@ -80,7 +86,29 @@ function isLoopbackOrigin(origin) {
   }
 }
 
-function getAuth(env) {
+/**
+ * Cocokkan asal permintaan dengan alamat resmi dan alamat cadangan.
+ * `APP_ORIGIN_ALIAS` berisi daftar dipisah koma selama pindah domain, supaya
+ * aplikasi tetap bisa menulis dari dua alamat sebelum alamat lama pensiun.
+ */
+function sameOriginRequest(request, env) {
+  const origins = [env.APP_ORIGIN, ...String(env.APP_ORIGIN_ALIAS || "").split(",")]
+    .map((value) => String(value || "").trim().replace(/\/$/, ""))
+    .filter(Boolean);
+  return origins.some((origin) => isSameOriginRequest(request, origin));
+}
+
+function getAuth(env, hasStoredOwnerPassword = false) {
+  // Hosting tanpa Freebuff memakai satu kata sandi pemilik.
+  if (env.OWNER_PASSWORD || hasStoredOwnerPassword) {
+    if (!ownerAuthCache || ownerAuthCache.password !== env.OWNER_PASSWORD) {
+      ownerAuthCache = {
+        password: env.OWNER_PASSWORD,
+        auth: createOwnerAuth(env),
+      };
+    }
+    return ownerAuthCache.auth;
+  }
   if (!authInstance) {
     if (!env.FREEBUFF_CLIENT_ID || !env.APP_ORIGIN) {
       throw new Error("Konfigurasi autentikasi belum lengkap");
@@ -93,6 +121,525 @@ function getAuth(env) {
     });
   }
   return authInstance;
+}
+
+const OWNER_SESSION_COOKIE = "owner_session";
+const OWNER_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
+const OWNER_ATTEMPT_LIMIT = 6;
+const OWNER_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+const OWNER_PASSWORD_KEY = "owner_password";
+// Workers produksi menolak PBKDF2 di atas 100.000 iterasi.
+const OWNER_PASSWORD_ITERATIONS = 100_000;
+const OWNER_PASSWORD_MIN_LENGTH = 8;
+const OWNER_PASSWORD_MAX_LENGTH = 128;
+
+let ownerAuthCache;
+const ownerAttempts = new Map();
+
+function base64UrlEncode(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlDecode(value) {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const binary = atob(normalized + "=".repeat((4 - (normalized.length % 4)) % 4));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function safeStringEqual(left, right) {
+  const a = new TextEncoder().encode(String(left));
+  const b = new TextEncoder().encode(String(right));
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let index = 0; index < a.length; index += 1) diff |= a[index] ^ b[index];
+  return diff === 0;
+}
+
+async function ownerSigningKey(env) {
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(`owner-session:${env.OWNER_PASSWORD}`),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+}
+
+function ownerCookie(env, value, maxAge) {
+  const secure = String(env.APP_ORIGIN || "").startsWith("https:") ? "; Secure" : "";
+  return `${OWNER_SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`;
+}
+
+async function readOwnerSession(env, request) {
+  const header = request.headers.get("cookie") || "";
+  const match = header.match(/(?:^|;\s*)owner_session=([^;]+)/);
+  if (!match) return null;
+  const [version, payload, signature] = match[1].split(".");
+  if (version !== "v1" || !payload || !signature) return null;
+  try {
+    const key = await ownerSigningKey(env);
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      base64UrlDecode(signature),
+      new TextEncoder().encode(`${version}.${payload}`),
+    );
+    if (!valid) return null;
+    const claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(payload)));
+    if (!claims || claims.sub !== "owner") return null;
+    if (typeof claims.exp !== "number" || claims.exp * 1000 < Date.now()) return null;
+    return { sub: "owner", name: "Pemilik" };
+  } catch {
+    return null;
+  }
+}
+
+let ownerSettingsPromise;
+
+function ensureOwnerSettings(db) {
+  if (!ownerSettingsPromise) {
+    ownerSettingsPromise = db
+      .prepare(
+        "CREATE TABLE IF NOT EXISTS owner_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)",
+      )
+      .run()
+      .then(
+        () => undefined,
+        (error) => {
+          ownerSettingsPromise = undefined;
+          throw error;
+        },
+      );
+  }
+  return ownerSettingsPromise;
+}
+
+async function hashOwnerPassword(password, salt, iterations) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const saltBuffer = salt.buffer.slice(
+    salt.byteOffset,
+    salt.byteOffset + salt.byteLength,
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: saltBuffer, iterations },
+    key,
+    256,
+  );
+  return base64UrlEncode(new Uint8Array(bits));
+}
+
+// Password yang sudah diganti disimpan sebagai hash di D1. Secret
+// OWNER_PASSWORD hanya dipakai selama password belum pernah diganti.
+async function hasStoredOwnerPassword(env) {
+  return Boolean(await readStoredOwnerPassword(env));
+}
+
+async function readStoredOwnerPassword(env) {
+  if (!env.DB) return null;
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM owner_settings WHERE key = ?",
+    )
+      .bind(OWNER_PASSWORD_KEY)
+      .first();
+    if (!row || typeof row.value !== "string") return null;
+    const parsed = JSON.parse(row.value);
+    if (typeof parsed?.hash !== "string" || typeof parsed?.salt !== "string") {
+      return null;
+    }
+    return {
+      hash: parsed.hash,
+      salt: parsed.salt,
+      iterations: Number.isInteger(parsed.iterations)
+        ? parsed.iterations
+        : OWNER_PASSWORD_ITERATIONS,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyOwnerPassword(env, password) {
+  const value = String(password ?? "");
+  if (!value) return false;
+  const stored = await readStoredOwnerPassword(env);
+  if (!stored) {
+    return Boolean(env.OWNER_PASSWORD) && safeStringEqual(value, env.OWNER_PASSWORD);
+  }
+  try {
+    const hash = await hashOwnerPassword(
+      value,
+      base64UrlDecode(stored.salt),
+      stored.iterations,
+    );
+    return safeStringEqual(hash, stored.hash);
+  } catch {
+    return false;
+  }
+}
+
+async function saveOwnerPassword(env, password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await hashOwnerPassword(password, salt, OWNER_PASSWORD_ITERATIONS);
+  const value = JSON.stringify({
+    hash,
+    salt: base64UrlEncode(salt),
+    iterations: OWNER_PASSWORD_ITERATIONS,
+  });
+  await ensureOwnerSettings(env.DB);
+  await env.DB.prepare(
+    "INSERT INTO owner_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+  )
+    .bind(OWNER_PASSWORD_KEY, value, new Date().toISOString())
+    .run();
+}
+
+async function handleOwnerVerify(request, env) {
+  if (request.method !== "POST") return json({ error: "Gunakan POST." }, 405);
+  if (!sameOriginRequest(request, env)) {
+    return json({ error: "Forbidden" }, 403);
+  }
+
+  const address = request.headers.get("cf-connecting-ip") || "lokal";
+  if (ownerAttemptsExceeded(address)) {
+    return json({ ok: false, error: "Terlalu banyak percobaan. Coba lagi dalam 10 menit." }, 429);
+  }
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const password = typeof body?.password === "string" ? body.password : "";
+
+  if (!(await verifyOwnerPassword(env, password))) {
+    recordOwnerAttempt(address);
+    return json({ ok: false, error: "Password salah." }, 401);
+  }
+
+  ownerAttempts.delete(address);
+  return json({ ok: true });
+}
+
+async function handleOwnerPassword(request, env) {
+  if (request.method !== "POST") return json({ error: "Gunakan POST." }, 405);
+  if (!sameOriginRequest(request, env)) {
+    return json({ error: "Forbidden" }, 403);
+  }
+
+  const user = await readOwnerSession(env, request);
+  if (!user) return json({ error: "Sign in required" }, 401);
+  if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const current = typeof body?.current === "string" ? body.current : "";
+  const next = typeof body?.password === "string" ? body.password : "";
+
+  if (!(await verifyOwnerPassword(env, current))) {
+    return json({ error: "Password sekarang salah." }, 401);
+  }
+  if (next.length < OWNER_PASSWORD_MIN_LENGTH) {
+    return json(
+      { error: `Password baru minimal ${OWNER_PASSWORD_MIN_LENGTH} karakter.` },
+      400,
+    );
+  }
+  if (next.length > OWNER_PASSWORD_MAX_LENGTH) {
+    return json(
+      { error: `Password baru maksimal ${OWNER_PASSWORD_MAX_LENGTH} karakter.` },
+      400,
+    );
+  }
+  if (next === current) {
+    return json({ error: "Password baru harus berbeda dari password sekarang." }, 400);
+  }
+
+  try {
+    await saveOwnerPassword(env, next);
+  } catch (error) {
+    console.error(
+      "owner_password_error",
+      error instanceof Error ? error.message : "unknown error",
+    );
+    return json({ error: "Password belum bisa disimpan. Coba lagi." }, 500);
+  }
+
+  ownerAttempts.delete(request.headers.get("cf-connecting-ip") || "lokal");
+  return json({ ok: true });
+}
+
+async function createOwnerSession(env, password) {
+  if (!(await verifyOwnerPassword(env, password))) return null;
+  const claims = {
+    sub: "owner",
+    name: "Pemilik",
+    exp: Math.floor(Date.now() / 1000) + OWNER_SESSION_TTL_SECONDS,
+  };
+  const payload = base64UrlEncode(
+    new TextEncoder().encode(JSON.stringify(claims)),
+  );
+  const key = await ownerSigningKey(env);
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`v1.${payload}`),
+  );
+  return `v1.${payload}.${base64UrlEncode(new Uint8Array(signature))}`;
+}
+
+function ownerAttemptsExceeded(key) {
+  const now = Date.now();
+  const entry = ownerAttempts.get(key);
+  if (!entry || entry.resetAt <= now) return false;
+  return entry.count >= OWNER_ATTEMPT_LIMIT;
+}
+
+function recordOwnerAttempt(key) {
+  const now = Date.now();
+  const entry = ownerAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    ownerAttempts.set(key, { count: 1, resetAt: now + OWNER_ATTEMPT_WINDOW_MS });
+    return;
+  }
+  entry.count += 1;
+}
+
+function safeReturnTo(value) {
+  if (typeof value !== "string") return "/";
+  if (!value.startsWith("/") || value.startsWith("//")) return "/";
+  return value;
+}
+
+function ownerLoginPage(message = "") {
+  const notice = message
+    ? `<p class="notice">${message}</p>`
+    : "";
+  return new Response(
+    `<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="theme-color" content="#061525" />
+<title>Masuk · ISP Management</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 28px; font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif; color: #0f1b2b;
+    background: radial-gradient(70% 60% at 85% 10%, rgba(56,214,255,.12), transparent 70%), radial-gradient(60% 55% at 10% 90%, rgba(47,123,255,.1), transparent 70%), #eef1f5; }
+  .shell { width: min(1060px, 100%); min-height: 640px; display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); overflow: hidden; border: 1px solid rgba(15,27,43,.06); border-radius: 26px; background: #fff; box-shadow: 0 34px 90px rgba(15,27,43,.16); }
+  .form-side { display: flex; flex-direction: column; padding: 40px 48px 34px; background: #fff; }
+  .wordmark { display: flex; align-items: center; gap: 10px; }
+  .wordmark .mini { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 10px; background: #07192b; box-shadow: 0 6px 18px rgba(7,25,43,.28); }
+  .wordmark svg { width: 24px; height: 24px; }
+  .wordmark strong { font-size: 15px; font-weight: 700; letter-spacing: -.01em; }
+  .form-body { width: 100%; max-width: 352px; margin: auto; padding: 34px 0; }
+  h1 { margin: 0; font-size: clamp(26px, 3vw, 32px); font-weight: 700; letter-spacing: -.03em; }
+  .sub { margin: 8px 0 0; font-size: 13px; line-height: 1.6; color: #667789; }
+  form { display: flex; flex-direction: column; margin-top: 26px; }
+  label { margin-bottom: 7px; font-size: 12px; font-weight: 600; color: #26384c; }
+  input { width: 100%; padding: 13px 14px; border: 1px solid #dbe2ea; border-radius: 11px; background: #fbfcfe; font: inherit; font-size: 16px; color: #0f1b2b; }
+  input::placeholder { font-size: 13px; color: #9aa7b6; }
+  input:focus { border-color: #8fb2ff; outline: none; box-shadow: 0 0 0 3px rgba(20,86,216,.12); }
+  button { margin-top: 18px; padding: 13px 16px; border: 0; border-radius: 11px; background: linear-gradient(180deg, #2f7bff, #1456d8); color: #fff; font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 20px rgba(20,86,216,.28); }
+  button:hover { background: linear-gradient(180deg, #2a70ec, #0f45b3); }
+  .notice { margin: 18px 0 0; padding: 10px 12px; border: 1px solid #f3c1bb; border-radius: 10px; background: #fdecea; color: #b42318; font-size: 12.4px; }
+  .note { margin-top: 18px; font-size: 11.4px; line-height: 1.7; color: #8a97a7; }
+  .legal { margin-top: auto; padding-top: 12px; font-size: 10.6px; line-height: 1.6; color: #9aa7b6; }
+  .art { position: relative; overflow: hidden; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 40px 32px 110px; color: #eaf6ff;
+    background: radial-gradient(70% 45% at 50% 38%, rgba(56,214,255,.14), transparent 70%), radial-gradient(90% 60% at 100% 100%, rgba(20,86,216,.28), transparent 70%), linear-gradient(165deg, #061525 0%, #081d31 55%, #051320 100%); }
+  .art::before { content: ""; position: absolute; inset: 0; background-image: radial-gradient(circle at 1px 1px, rgba(160,220,255,.14) 1px, transparent 0); background-size: 26px 26px; pointer-events: none; }
+  .glow { position: absolute; top: 24%; left: 50%; width: 340px; height: 340px; transform: translateX(-50%); border-radius: 50%; background: radial-gradient(circle, rgba(56,214,255,.22), transparent 68%); filter: blur(6px); pointer-events: none; }
+  .art-inner { position: relative; display: flex; flex-direction: column; align-items: center; text-align: center; }
+  .art-inner > svg { width: min(250px, 62%); height: auto; filter: drop-shadow(0 0 26px rgba(56,214,255,.4)); }
+  .name { margin: 10px 0 0; font-size: clamp(34px, 4vw, 46px); font-weight: 800; letter-spacing: -.035em; color: #fff; }
+  .tagline { margin: 6px 0 0; font-size: 11.4px; font-weight: 600; letter-spacing: .2em; color: #dbeafe; }
+  .art-foot { position: absolute; bottom: 34px; left: 0; right: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .art-foot img { width: 132px; height: auto; }
+  .art-foot span { font-size: 10.4px; color: #9fb3c8; }
+  @media (max-width: 980px) {
+    body { padding: 18px; }
+    .shell { grid-template-columns: 1fr; min-height: 0; }
+    .art { grid-row: 1; padding: 30px 24px 74px; }
+    .art-inner > svg { width: 118px; }
+    .name { margin-top: 4px; font-size: 28px; }
+    .tagline { font-size: 9.6px; letter-spacing: .16em; }
+    .art-foot { bottom: 18px; }
+    .art-foot img { width: 96px; }
+    .form-side { padding: 28px 28px 26px; }
+    .form-body { padding: 26px 0; }
+  }
+  @media (max-width: 640px) {
+    body { padding: 0; }
+    .shell { width: 100%; min-height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
+    .art { padding: 22px 20px 62px; }
+    .art-inner > svg { width: 96px; }
+    .name { font-size: 24px; }
+    .art-foot img { width: 84px; }
+    .form-side { padding: 22px 22px 24px; }
+    .form-body { max-width: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="shell">
+    <section class="form-side">
+      <div class="wordmark">
+        <span class="mini">${paneMarkSvg()}</span>
+        <strong>ISP Management</strong>
+      </div>
+      <div class="form-body">
+        <h1>Welcome Back!</h1>
+        <p class="sub">Silakan masuk ke akun Anda.</p>
+        <form method="post" action="/auth/owner">
+          <label for="password">Kata sandi</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Masukkan kata sandi" autofocus required />
+          ${notice}
+          <button type="submit">Masuk</button>
+        </form>
+        <p class="note">Halaman ini hanya untuk pemilik akun. Data prospek dan penawaran terbuka setelah Anda masuk.</p>
+      </div>
+      <p class="legal">Dengan masuk, Anda setuju bahwa data hanya dipakai untuk mengelola prospek dan penawaran.</p>
+    </section>
+    <aside class="art">
+      <div class="glow"></div>
+      <div class="art-inner">
+        ${paneMarkSvg()}
+        <p class="name">Pane</p>
+        <p class="tagline">ISP MANAGEMENT SYSTEM</p>
+      </div>
+      <div class="art-foot">
+        <img src="${asnetLogo}" alt="ASNET" />
+        <span>www.as.net.id</span>
+      </div>
+    </aside>
+  </div>
+</body>
+</html>`,
+    {
+      status: message ? 401 : 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "private, no-store",
+      },
+    },
+  );
+}
+
+function paneMarkSvg() {
+  return `<svg viewBox="0 0 240 240" fill="none" aria-hidden="true">
+  <defs><linearGradient id="pane-mark" x1="72" y1="46" x2="176" y2="196" gradientUnits="userSpaceOnUse"><stop stop-color="#5ef2ff"/><stop offset=".55" stop-color="#38d6ff"/><stop offset="1" stop-color="#2f7bff"/></linearGradient></defs>
+  <g stroke="url(#pane-mark)" stroke-linecap="round"><path d="M120 20a98 98 0 0 1 94 74" stroke-width="3" opacity=".6"/><path d="M42 86a98 98 0 0 1 52-58" stroke-width="3" opacity=".45"/><path d="M24 136a98 98 0 0 0 48 73" stroke-width="3" opacity=".35"/><path d="M120 44a74 74 0 0 1 70 56" stroke-width="2.4" opacity=".5"/><path d="M62 96a74 74 0 0 1 32-42" stroke-width="2.4" opacity=".4"/><path d="M52 138a74 74 0 0 0 32 54" stroke-width="2.4" opacity=".3"/></g>
+  <g stroke="url(#pane-mark)" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"><path d="M92 172V84h26a30 30 0 0 1 0 60h-18"/><path d="M92 172v14"/><path d="M166 116h22"/><path d="M70 62h20a10 10 0 0 1 10 10"/><path d="M170 164l-24 8"/></g>
+  <g fill="#08192b" stroke="url(#pane-mark)" stroke-width="6"><circle cx="58" cy="70" r="10"/><circle cx="196" cy="70" r="10"/><circle cx="192" cy="170" r="10"/><circle cx="62" cy="180" r="10"/></g>
+</svg>`;
+}
+
+async function handleOwnerLogin(request, env, url) {
+  const returnTo = safeReturnTo(url.searchParams.get("returnTo"));
+  if (request.method === "GET") return ownerLoginPage();
+  if (request.method !== "POST") {
+    return new Response("Gunakan GET atau POST.", { status: 405 });
+  }
+
+  const address = request.headers.get("cf-connecting-ip") || "lokal";
+  if (ownerAttemptsExceeded(address)) {
+    return ownerLoginPage("Terlalu banyak percobaan. Coba lagi dalam 10 menit.");
+  }
+
+  let password = "";
+  try {
+    const form = await request.formData();
+    password = String(form.get("password") ?? "");
+  } catch {
+    password = "";
+  }
+
+  const token = await createOwnerSession(env, password);
+  if (!token) {
+    recordOwnerAttempt(address);
+    return ownerLoginPage("Kata sandi salah.");
+  }
+
+  ownerAttempts.delete(address);
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location: returnTo,
+      "Set-Cookie": ownerCookie(env, token, OWNER_SESSION_TTL_SECONDS),
+      "Cache-Control": "private, no-store",
+    },
+  });
+}
+
+function createOwnerAuth(env) {
+  const auth = {
+    async getUser(request) {
+      return readOwnerSession(env, request);
+    },
+    wrap(handler) {
+      return async (request, environment) => {
+        const url = new URL(request.url);
+        const activeEnv = environment ?? env;
+
+        if (url.pathname === "/auth/owner") {
+          return handleOwnerLogin(request, activeEnv, url);
+        }
+        if (url.pathname === "/auth/freebuff/signin") {
+          const target = new URL("/auth/owner", url.origin);
+          const returnTo = url.searchParams.get("returnTo");
+          if (returnTo) target.searchParams.set("returnTo", returnTo);
+          return new Response(null, {
+            status: 303,
+            headers: { Location: target.toString(), "Cache-Control": "private, no-store" },
+          });
+        }
+        if (url.pathname === "/auth/freebuff/session") {
+          const user = await readOwnerSession(activeEnv, request);
+          return json({ user });
+        }
+        if (url.pathname === "/auth/owner/verify") {
+          return handleOwnerVerify(request, activeEnv);
+        }
+        if (url.pathname === "/auth/owner/password") {
+          return handleOwnerPassword(request, activeEnv);
+        }
+        if (url.pathname === "/auth/freebuff/signout") {
+          if (request.method !== "POST") return json({ error: "Gunakan POST." }, 405);
+          if (!sameOriginRequest(request, activeEnv)) {
+            return json({ error: "Asal permintaan tidak dikenal" }, 403);
+          }
+          return new Response(null, {
+            status: 303,
+            headers: {
+              Location: "/",
+              "Set-Cookie": ownerCookie(activeEnv, "", 0),
+              "Cache-Control": "private, no-store",
+            },
+          });
+        }
+        return handler(request, environment);
+      };
+    },
+  };
+  return auth;
 }
 
 function ensureSchema(db) {
@@ -211,8 +758,15 @@ function contentDisposition(name, download = false) {
   return `${mode}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
 
+function fileStore(env) {
+  if (env.FILES) return { kind: "r2", bucket: env.FILES };
+  if (env.FILES_KV) return { kind: "kv", bucket: env.FILES_KV };
+  return null;
+}
+
 async function handleFiles(request, env, auth) {
-  if (!env.FILES) return json({ error: "Penyimpanan file belum tersedia" }, 500);
+  const store = fileStore(env);
+  if (!store) return json({ error: "Penyimpanan file belum tersedia" }, 500);
 
   const url = new URL(request.url);
 
@@ -223,7 +777,7 @@ async function handleFiles(request, env, auth) {
         headers: { Allow: "POST", "Cache-Control": "private, no-store" },
       });
     }
-    if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+    if (!sameOriginRequest(request, env)) {
       return json({ error: "Forbidden" }, 403);
     }
 
@@ -272,10 +826,14 @@ async function handleFiles(request, env, auth) {
     const uploadedAt = new Date().toISOString();
 
     try {
-      await env.FILES.put(key, bytes, {
-        httpMetadata: { contentType: "application/pdf" },
-        customMetadata: { name },
-      });
+      if (store.kind === "r2") {
+        await store.bucket.put(key, bytes, {
+          httpMetadata: { contentType: "application/pdf" },
+          customMetadata: { name },
+        });
+      } else {
+        await store.bucket.put(key, bytes, { metadata: { name } });
+      }
     } catch (error) {
       console.error(
         "file_put_error",
@@ -303,7 +861,7 @@ async function handleFiles(request, env, auth) {
     });
   }
 
-  if (request.method === "DELETE" && !isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (request.method === "DELETE" && !sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
 
@@ -313,7 +871,7 @@ async function handleFiles(request, env, auth) {
   const key = `${user.sub}/${match[1]}.pdf`;
   if (request.method === "DELETE") {
     try {
-      await env.FILES.delete(key);
+      await store.bucket.delete(key);
     } catch (error) {
       console.error(
         "file_delete_error",
@@ -324,9 +882,23 @@ async function handleFiles(request, env, auth) {
     return json({ ok: true });
   }
 
-  let object;
+  let body = null;
+  let storedName = "";
+  let size = 0;
   try {
-    object = await env.FILES.get(key);
+    if (store.kind === "r2") {
+      const object = await store.bucket.get(key);
+      if (!object) return json({ error: "PDF tidak ditemukan" }, 404);
+      body = object.body;
+      storedName = object.customMetadata?.name || "";
+      size = object.size;
+    } else {
+      const object = await store.bucket.getWithMetadata(key, "arrayBuffer");
+      if (!object?.value) return json({ error: "PDF tidak ditemukan" }, 404);
+      body = object.value;
+      storedName = object.metadata?.name || "";
+      size = object.value.byteLength;
+    }
   } catch (error) {
     console.error(
       "file_get_error",
@@ -334,18 +906,17 @@ async function handleFiles(request, env, auth) {
     );
     return json({ error: "Gagal membaca PDF" }, 500);
   }
-  if (!object) return json({ error: "PDF tidak ditemukan" }, 404);
 
-  const name = sanitizeFilename(object.customMetadata?.name || "penawaran.pdf");
+  const name = sanitizeFilename(storedName || "penawaran.pdf");
   const download = url.searchParams.get("download") === "1";
   const headers = new Headers({
     "Content-Type": "application/pdf",
     "Content-Disposition": contentDisposition(name, download),
     "Cache-Control": "private, no-store",
     "X-Content-Type-Options": "nosniff",
-    "Content-Length": String(object.size),
+    "Content-Length": String(size),
   });
-  return new Response(request.method === "HEAD" ? null : object.body, { headers });
+  return new Response(request.method === "HEAD" ? null : body, { headers });
 }
 
 async function handleCorporate(request, env, auth, isRefresh) {
@@ -359,7 +930,7 @@ async function handleCorporate(request, env, auth, isRefresh) {
         headers: { Allow: "POST", "Cache-Control": "private, no-store" },
       });
     }
-    if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+    if (!sameOriginRequest(request, env)) {
       return json({ error: "Forbidden" }, 403);
     }
   } else if (request.method !== "GET") {
@@ -407,7 +978,7 @@ async function handleCorporateEnrich(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -433,7 +1004,7 @@ async function handleCorporateProspectSync(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -494,7 +1065,7 @@ async function handleCorporateLeadEnrich(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -531,7 +1102,7 @@ async function handleCorporateCoordinateRepair(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -588,7 +1159,7 @@ async function handleCorporateRelabel(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -618,7 +1189,7 @@ async function handleCorporateScreeningBackfill(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -648,7 +1219,7 @@ async function handleCorporateRobotScreeningReview(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -691,7 +1262,7 @@ async function handleCorporateRobotSettings(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -722,7 +1293,7 @@ async function handleCorporateRobotCandidates(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -752,7 +1323,7 @@ async function handleCorporateRobotRun(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -790,6 +1361,53 @@ async function handleCorporateRobotRun(request, env, auth) {
   }
 }
 
+async function handleCorporateLeaderChat(request, env, auth) {
+  if (request.method !== "POST") {
+    return new Response(null, {
+      status: 405,
+      headers: { Allow: "POST", "Cache-Control": "private, no-store" },
+    });
+  }
+  if (!sameOriginRequest(request, env)) {
+    return json({ error: "Forbidden" }, 403);
+  }
+  if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
+  const user = await auth.getUser(request);
+  if (!user) return json({ error: "Sign in required" }, 401);
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const message = typeof body?.message === "string" ? body.message.trim() : "";
+  if (!message) return json({ error: "Pesan belum diisi." }, 400);
+  try {
+    const snapshot = await readLeaderSnapshot(env.DB);
+    if (!snapshot.ownerId) snapshot.ownerId = user.sub;
+    if (!snapshot.settings) snapshot.settings = { owner_id: user.sub };
+    const exec = await executeLeaderCommand(message, snapshot, env, env.DB);
+    let reply = exec.reply;
+    if (!reply) {
+      reply = buildLeaderReply(message, snapshot);
+      if (!reply) {
+        const generated = await askLeaderModel(env.DB, env, snapshot, message);
+        if (generated) reply = generated;
+      }
+      if (!reply) reply = "Maaf, saya belum bisa menjawab. Coba tanyakan progress tim, prospek, atau penawaran.";
+    }
+    // Simpan percakapan agar AI Leader belajar dari interaksi sebelumnya.
+    void appendLeaderMemory(env.DB, message, reply);
+    return json({ reply, executed: exec.executed, actions: exec.actions || [] });
+  } catch (error) {
+    console.error(
+      "corporate_leader_chat_error",
+      error instanceof Error ? error.message : "unknown error",
+    );
+    return json({ error: "Chat AI Leader belum berhasil." }, 502);
+  }
+}
+
 async function handleCorporateRobotTelegramTest(request, env, auth) {
   if (request.method !== "POST") {
     return new Response(null, {
@@ -797,7 +1415,7 @@ async function handleCorporateRobotTelegramTest(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -821,7 +1439,7 @@ async function handleCorporateRobotTelegramRetry(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -851,7 +1469,7 @@ async function handleCorporateRobotTelegramDetect(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   if (!env.DB) return json({ error: "Database belum tersedia" }, 500);
@@ -1055,7 +1673,7 @@ async function handleWhatsAppSend(request, env, auth) {
       headers: { Allow: "POST", "Cache-Control": "private, no-store" },
     });
   }
-  if (!isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (!sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
   const user = await auth.getUser(request);
@@ -1084,7 +1702,7 @@ async function handleState(request, env, auth) {
   if (!db) return json({ error: "Database belum tersedia" }, 500);
 
   // Tolak permintaan lintas-origin untuk semua perubahan data.
-  if (request.method === "PUT" && !isSameOriginRequest(request, env.APP_ORIGIN)) {
+  if (request.method === "PUT" && !sameOriginRequest(request, env)) {
     return json({ error: "Forbidden" }, 403);
   }
 
@@ -1170,8 +1788,9 @@ async function handleState(request, env, auth) {
   }
 }
 
-function setup(env) {
-  const auth = getAuth(env);
+async function setup(env) {
+  const hasStored = await hasStoredOwnerPassword(env);
+  const auth = getAuth(env, hasStored);
 
   if (!appHandler) {
     appHandler = auth.wrap(async (request, environment) => {
@@ -1224,6 +1843,9 @@ function setup(env) {
       }
       if (url.pathname === "/api/corporate/robot/run") {
         return handleCorporateRobotRun(request, environment, auth);
+      }
+      if (url.pathname === "/api/corporate/leader/chat") {
+        return handleCorporateLeaderChat(request, environment, auth);
       }
       if (url.pathname === "/api/corporate/robot/candidates") {
         return handleCorporateRobotCandidates(request, environment, auth);
@@ -1296,7 +1918,8 @@ export default {
           }
         }
       }
-      return await setup(env)(request, env);
+      const handler = await setup(env);
+      return await handler(request, env);
     } catch (error) {
       console.error(
         "worker_error",

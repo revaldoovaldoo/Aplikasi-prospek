@@ -66,6 +66,44 @@ export async function fetchSession(): Promise<SessionUser | null> {
   return (body.user as SessionUser | null) ?? null;
 }
 
+/** Periksa password log-in untuk membuka Password PO (jumlah komisi). */
+export async function verifyOwnerPassword(password: string): Promise<boolean> {
+  const response = await fetch("/auth/owner/verify", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password }),
+  });
+  const body = await readJson(response);
+  if (response.status === 401) return false;
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      typeof body?.error === "string" ? body.error : "Password belum bisa diperiksa.",
+    );
+  }
+  return body?.ok === true;
+}
+
+/** Ganti password log-in. Password baru juga membuka Password PO. */
+export async function changeOwnerPassword(
+  current: string,
+  password: string,
+): Promise<void> {
+  const response = await fetch("/auth/owner/password", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ current, password }),
+  });
+  if (response.ok) return;
+  const body = await readJson(response);
+  throw new ApiError(
+    response.status,
+    typeof body?.error === "string" ? body.error : "Password belum bisa diganti.",
+  );
+}
+
 export async function fetchState(): Promise<StateSnapshot> {
   const response = await fetch("/api/data", {
     credentials: "same-origin",
@@ -392,6 +430,33 @@ export async function runCorporateRobot(limit = 2): Promise<CorporateRobotRunRes
     throw new ApiError(500, "Respons robot tidak dikenali.");
   }
   return body as unknown as CorporateRobotRunResult;
+}
+
+export async function chatWithLeader(
+  message: string,
+): Promise<{ reply: string; executed: boolean; actions: string[] }> {
+  const response = await fetch("/api/corporate/leader/chat", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message }),
+  });
+  const body = await readJson(response);
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      response.status === 401
+        ? "Sesi berakhir."
+        : robotErrorMessage(body, "Chat AI Leader belum berhasil."),
+    );
+  }
+  return {
+    reply: typeof body?.reply === "string" ? body.reply : "",
+    executed: Boolean(body?.executed),
+    actions: Array.isArray(body?.actions)
+      ? body.actions.filter((item): item is string => typeof item === "string")
+      : [],
+  };
 }
 
 export async function detectCorporateRobotTelegram(): Promise<{

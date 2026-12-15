@@ -19,15 +19,48 @@ npm run build:site
 
 Hasil build: `deploy/worker.js` dan folder `dist/`.
 
+## 1b. Tanpa terminal: lewat dashboard Cloudflare
+
+Akun Cloudflare Anda sudah terhubung ke GitHub, jadi seluruh langkah di bawah
+bisa dikerjakan dari browser. Tidak perlu memasang apa pun.
+
+1. **Storage & Databases → D1 SQL database → Create** → nama `quotedesk`.
+   Buka database itu, salin **Database ID**.
+2. **Storage & Databases → KV → Create namespace** → nama `quotedesk-files`.
+   KV gratis dan tidak meminta nomor kartu. R2 tidak wajib.
+3. Di GitHub, buka `wrangler.selfhost.toml` → **Edit** → ganti
+   `GANTI_DENGAN_DATABASE_ID` dengan Database ID tadi → **Commit**.
+4. **Workers & Pages → Create → Workers → Import a repository** → pilih
+   `revaldoovaldoo/Aplikasi-prospek`, branch `main`.
+   - Build command: `npm run build:site`
+   - Deploy command: `npx wrangler deploy --config wrangler.selfhost.toml`
+5. Setelah build pertama, salin alamat Worker
+   (`https://ispmanagement.pane-asnet.workers.dev`). Isi alamat itu di
+   `APP_ORIGIN` pada `wrangler.selfhost.toml`, lalu **Retry build**.
+6. **Worker → Settings → Variables and Secrets** → tambah sebagai secret:
+   `EXA_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `TELEGRAM_BOT_TOKEN`,
+   `ROBOT_CRON_SECRET`. Tanpa ini halaman tetap terbuka, tetapi robot AI dan
+   Telegram tidak jalan.
+7. Isi `FREEBUFF_CLIENT_ID` seperti langkah 7 di bawah, lalu build ulang.
+
+Halaman pertama akan meminta login. Selama `FREEBUFF_CLIENT_ID` masih
+placeholder, aplikasi menolak membuka data.
+
 ## 2. Buat database dan penyimpanan berkas
 
 ```bash
 npx wrangler login
 npx wrangler d1 create quotedesk
-npx wrangler r2 bucket create quotedesk-files
+npx wrangler kv namespace create quotedesk-files
 ```
 
-Perintah pertama menampilkan `database_id`. Catat nilainya.
+Perintah pertama menampilkan `database_id`. Catat nilainya, lalu salin `id`
+dari namespace KV.
+
+PDF disimpan di KV. Kuota gratisnya 1 GB, satu nilai maksimal 25 MB, dan
+1.000 tulis per hari. Itu cukup untuk penawaran dan PO. Kalau nanti R2 aktif
+(tanpa biaya untuk pemakaian kecil, tetapi R2 meminta kartu), tambahkan
+binding `FILES`. Worker memakai R2 lebih dulu dan KV sebagai cadangan.
 
 ## 3. Buat wrangler.toml
 
@@ -49,9 +82,14 @@ binding = "DB"
 database_name = "quotedesk"
 database_id = "GANTI-DENGAN-DATABASE-ID"
 
-[[r2_buckets]]
-binding = "FILES"
-bucket_name = "quotedesk-files"
+[[kv_namespaces]]
+binding = "FILES_KV"
+id = "GANTI-DENGAN-KV-NAMESPACE-ID"
+
+# Opsional: aktifkan hanya kalau R2 sudah aktif di akun Anda.
+# [[r2_buckets]]
+# binding = "FILES"
+# bucket_name = "quotedesk-files"
 
 [vars]
 APP_ORIGIN = "https://prospek.domain-anda.com"
@@ -86,7 +124,7 @@ npx wrangler deploy
 ```
 
 Worker membuat semua tabel otomatis pada permintaan pertama. Tidak ada
-migrasi manual. URL sementara berbentuk `https://quotedesk.<subdomain>.workers.dev`.
+migrasi manual. URL sementara berbentuk `https://ispmanagement.pane-asnet.workers.dev`.
 
 ## 6. Pasang domain sendiri
 
@@ -108,7 +146,27 @@ application** → **Self-hosted**. Isi domain tadi, lalu buat satu policy
 e-mail dan kode sekali pakai dari Cloudflare; tidak ada password yang
 disimpan aplikasi.
 
-**Pilihan B — login Freebuff.**
+**Pilihan B — satu kata sandi pemilik (paling cocok untuk HP).**
+Tidak perlu akun Freebuff. Buat satu secret bernama `OWNER_PASSWORD`:
+
+```bash
+npx wrangler secret put OWNER_PASSWORD --config wrangler.selfhost.toml
+```
+
+Selama secret itu ada, aplikasi memakai halaman `/auth/freebuff/signin` yang
+diarahkan ke `/auth/owner`. Halaman itu meminta kata sandi, lalu menyimpan sesi
+30 hari di cookie `HttpOnly`. Enam percobaan salah per 10 menit akan ditolak.
+Hapus secret itu untuk kembali memakai login Freebuff.
+
+Kata sandi bisa diganti dari HP: buka **Profil** → **Ubah Password log-in**.
+Kata sandi baru minimal 8 karakter dan disimpan sebagai hash PBKDF2 di tabel
+`owner_settings` D1. Setelah penggantian pertama, nilai secret
+`OWNER_PASSWORD` tidak dipakai lagi. Kata sandi yang sama juga membuka
+**Password PO** (jumlah komisi), jadi PIN 6 digit tidak diperlukan.
+Penggantian butuh 2 panggilan PBKDF2; Workers gratis menolak di atas 100.000
+iterasi, jadi angka itu dipakai.
+
+**Pilihan C — login Freebuff.**
 Buat client OIDC baru di akun Freebuff Anda, lalu isi `FREEBUFF_CLIENT_ID`,
 `FREEBUFF_ISSUER`, dan `APP_ORIGIN` di `wrangler.toml`. Ini jalur yang sama
 dengan aplikasi sekarang. ID login dan password mengikuti akun Freebuff Anda.
@@ -125,7 +183,7 @@ Alternatif gratis tanpa GitHub Actions: cron Cloudflare di `wrangler.toml`.
 
 ```toml
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["* * * * 1-6"]
 ```
 
 Cron itu memanggil Worker yang sama; handler `/api/corporate/robot/cron`
@@ -152,7 +210,7 @@ penawaran, PO, dan BAST.
 | --- | --- |
 | Alamat web | `APP_ORIGIN` + custom domain |
 | ID login | `FREEBUFF_CLIENT_ID` atau policy Cloudflare Access |
-| Password login | Akun penyedia login (bukan di aplikasi) |
+| Password login | `OWNER_PASSWORD` lalu diubah di Profil (hash di D1) |
 | Database | `database_id` dan `bucket_name` |
 | Tujuan Telegram | Panel Robot AI → Deteksi chat ID |
 

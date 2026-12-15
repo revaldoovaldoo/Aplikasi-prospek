@@ -1,13 +1,25 @@
 import { ensureCorporateSchema } from "./corporate.js";
 import { selectPicPhone } from "./phone.js";
 import {
+  enrichCorporateEmails,
+} from "./corporate.js";
+import {
+  repairCorporateCoordinates,
+} from "./research.js";
+import {
+  maybeSendDailyPublisherReport,
   readStats,
   readTelegramOutboxHealth,
   retryStuckTelegram,
+  runCorporateRobot,
   sendTelegram,
+  sendTestTelegram,
+  updateRobotSettings,
 } from "./robot.js";
 
 const TELEGRAM_WEBHOOK_SECRET_KEY = "telegram_webhook_secret";
+const AI_LEADER_MEMORY_KEY = "ai_leader_chat_memory";
+const AI_LEADER_MEMORY_LIMIT = 40;
 const TELEGRAM_WEBHOOK_URL_KEY = "telegram_webhook_url";
 const TELEGRAM_UPDATE_KEY_PREFIX = "telegram_leader_update:";
 const JENOVA_API_BASE = "https://api.jenova.ai/v1";
@@ -46,6 +58,39 @@ async function writeMeta(db, key, value) {
     )
     .bind(key, value)
     .run();
+}
+
+export async function readLeaderMemory(db) {
+  if (!db) return [];
+  try {
+    const raw = await readMeta(db, AI_LEADER_MEMORY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(-AI_LEADER_MEMORY_LIMIT) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function appendLeaderMemory(db, userText, leaderReply) {
+  if (!db) return;
+  try {
+    const current = await readLeaderMemory(db);
+    const now = new Date().toISOString();
+    const next = current.concat([
+      { role: "user", text: clean(userText), ts: now },
+      { role: "assistant", text: clean(leaderReply), ts: now },
+    ]);
+    await writeMeta(
+      db,
+      AI_LEADER_MEMORY_KEY,
+      JSON.stringify(next.slice(-AI_LEADER_MEMORY_LIMIT)),
+    );
+  } catch (error) {
+    console.error(
+      "ai_leader_memory_write_error",
+      error instanceof Error ? error.message : "unknown error",
+    );
+  }
 }
 
 function formatDate(value) {
@@ -127,7 +172,7 @@ export async function readLeaderSnapshot(db) {
 
   let stats = emptyStats();
   try {
-    stats = await readStats(db);
+    stats = await readStats(db, { share: false });
   } catch (error) {
     console.error(
       "ai_leader_stats_error",
@@ -169,6 +214,34 @@ export async function readLeaderSnapshot(db) {
     : null;
   const lastRunAt =
     lastRunRow?.finished_at || lastRunRow?.started_at || "";
+
+  // Data operasional tim robot. Dipakai AI Leader untuk menjawab pertanyaan
+  // tentang Robot AI: jadwal, tick cron terakhir, laporan harian, dan setelan.
+  const runtime = {
+    schedule: "Setiap menit, Senin-Sabtu (24 jam). Minggu libur.",
+    cronTickAt: "",
+    lastRunAt,
+    dailyReportAt: "",
+    enabled: null,
+    autoPublish: null,
+    telegramChatId: "",
+  };
+  try {
+    const meta = await db
+      .prepare(
+        "SELECT key, value FROM corporate_meta WHERE key IN ('robot_last_cron_tick', 'telegram_daily_report_at')",
+      )
+      .all();
+    for (const row of meta.results ?? []) {
+      if (row.key === "robot_last_cron_tick") runtime.cronTickAt = row.value || "";
+      if (row.key === "telegram_daily_report_at") runtime.dailyReportAt = row.value || "";
+    }
+  } catch (error) {
+    console.error(
+      "ai_leader_runtime_error",
+      error instanceof Error ? error.message : "unknown error",
+    );
+  }
 
   let leads = [];
   try {
@@ -224,7 +297,7 @@ export async function readLeaderSnapshot(db) {
       error instanceof Error ? error.message : "unknown error",
     );
   }
-  return { stats, lastRun, lastRunAt, settings, ownerId, data, leads, outbox };
+  return { stats, lastRun, lastRunAt, runtime, settings, ownerId, data, leads, outbox };
 }
 
 function statsLine(label, value, extra = "") {
@@ -927,6 +1000,12 @@ function compactSnapshot(snapshot) {
     outbox: snapshot.outbox || emptyOutbox(),
     lastRun: snapshot.lastRun,
     lastRunAt: snapshot.lastRunAt,
+    robotRuntime: {
+      ...(snapshot.runtime || {}),
+      enabled: snapshot.settings ? Boolean(snapshot.settings.enabled) : null,
+      autoPublish: snapshot.settings ? Boolean(snapshot.settings.auto_publish) : null,
+      telegramChatId: clean(snapshot.settings?.telegram_chat_id),
+    },
     leadCoverage: leadCoverageRows(leads.filter(leadHasContact)),
     leadSamples,
     companies: companies.slice(0, 300).map((company) => ({
@@ -1014,17 +1093,25 @@ export async function askJenova(db, env, snapshot, text) {
   if (!sessionId) sessionId = await createJenovaSession(db, env, ownerId);
   if (!sessionId) return "";
 
+  const memory = await readLeaderMemory(db);
+  const history = memory
+    .slice(-12)
+    .map((item) => `${item.role === "user" ? "Pengguna" : "AI Leader"}: ${clean(item.text)}`)
+    .join("\n");
   const prompt = [
     "Kamu adalah AI Leader untuk aplikasi Hallo Pane (prospek, penawaran, PO, BAST, robot Corporate Engine, dan antrean Telegram).",
     "Jawab dalam bahasa Indonesia yang ringkas dan spesifik. Gunakan hanya DATA APLIKASI di bawah.",
     "Ini mode baca-saja: jangan pernah menyatakan bahwa kamu sudah mengubah, menghapus, mengirim, atau menyimpan data.",
     "Jangan mengarang nama perusahaan, nomor penawaran, nominal, atau status yang tidak ada di data. Jika data tidak cukup, katakan demikian.",
+    "Gunakan riwayat percakapan untuk memahami konteks dan jangan meminta pengguna mengulang permintaan yang sudah pernah dijawab.",
+    "Pertanyaan tentang Robot AI (tim, jadwal, antrean, tick cron, lead terbit, laporan Telegram) jawab dari robotRuntime, stats, outbox, dan lastRun.",
     "",
+    history ? `RIWAYAT PERCAKAPAN:\n${history}\n` : "",
     "DATA APLIKASI:",
     compactSnapshot(snapshot),
     "",
     `PERTANYAAN: ${clean(text)}`,
-  ].join("\n");
+  ].filter(Boolean).join("\n");
 
   try {
     let result = await jenovaPost(`/sessions/${sessionId}/messages`, key, {
@@ -1067,21 +1154,29 @@ export async function askJenova(db, env, snapshot, text) {
  * gratis tanpa kartu kredit. Keduanya menerima prompt yang sama dengan
  * askJenova: snapshot aplikasi yang sudah diringkas, mode baca-saja.
  */
-export async function askFreeLeader(env, snapshot, text) {
+export async function askFreeLeader(db, env, snapshot, text) {
   const gemini = clean(env?.GEMINI_API_KEY);
   const groq = clean(env?.GROQ_API_KEY);
   if (!gemini && !groq) return "";
+  const memory = db ? await readLeaderMemory(db) : [];
+  const history = memory
+    .slice(-12)
+    .map((item) => `${item.role === "user" ? "Pengguna" : "AI Leader"}: ${clean(item.text)}`)
+    .join("\n");
   const prompt = [
     "Kamu adalah AI Leader untuk aplikasi Hallo Pane (prospek, penawaran, PO, BAST, robot Corporate Engine, dan antrean Telegram).",
     "Jawab dalam bahasa Indonesia yang ringkas dan spesifik. Gunakan hanya DATA APLIKASI di bawah.",
     "Ini mode baca-saja: jangan pernah menyatakan bahwa kamu sudah mengubah, menghapus, mengirim, atau menyimpan data.",
     "Jangan mengarang nama perusahaan, nomor penawaran, nominal, atau status yang tidak ada di data. Jika data tidak cukup, katakan demikian.",
+    "Gunakan riwayat percakapan untuk memahami konteks dan jangan meminta pengguna mengulang permintaan yang sudah pernah dijawab.",
+    "Pertanyaan tentang Robot AI (tim, jadwal, antrean, tick cron, lead terbit, laporan Telegram) jawab dari robotRuntime, stats, outbox, dan lastRun.",
+    history ? `\nRIWAYAT PERCAKAPAN:\n${history}\n` : "",
     "",
     "DATA APLIKASI:",
     compactSnapshot(snapshot),
     "",
     `PERTANYAAN: ${clean(text)}`,
-  ].join("\n");
+  ].filter(Boolean).join("\n");
 
   const post = async (url, headers, body) => {
     const response = await fetch(url, {
@@ -1143,7 +1238,7 @@ export async function askFreeLeader(env, snapshot, text) {
 export async function askLeaderModel(db, env, snapshot, text) {
   const paid = await askJenova(db, env, snapshot, text);
   if (paid) return paid;
-  return askFreeLeader(env, snapshot, text);
+  return askFreeLeader(db, env, snapshot, text);
 }
 
 export function isRetryRequest(text) {
@@ -1170,6 +1265,154 @@ async function actionReply(text, snapshot, env, db) {
     "Pesan uncertain tidak dikirim ulang otomatis/manual biasa untuk mencegah duplikat.",
   );
   return lines.join("\n");
+}
+
+/**
+ * AI Leader mengeksekusi perintah dari chat (aplikasi atau Telegram). Mengembalikan
+ * { reply, executed, actions }. Jika tidak ada perintah eksekusi, executed=false
+ * dan pemanggil melanjutkan alur tanya-jawab biasa.
+ */
+export async function executeLeaderCommand(text, snapshot, env, db) {
+  const raw = clean(text);
+  const command = raw.replace(/^hai\s*bro[,\.\s]*/i, "").trim() || raw;
+  const actions = [];
+  const lower = command.toLowerCase();
+
+  const runIntent = /(jalankan|run|eksekusi|lakukan|kerjakan|proses|aktifkan|start|maksimal|percepat|cepat|akselerasi)/i.test(
+    lower,
+  );
+  const reportIntent = /(laporan|report|ringkasan harian)/i.test(lower);
+  const settingsIntent = /(aktifkan robot|matikan robot|enable|disable|jeda|pause|robot on|robot off)/i.test(
+    lower,
+  );
+  const retryIntent = isRetryRequest(lower);
+  const testIntent = /(tes telegram|test telegram|uji telegram)/i.test(lower);
+  const enrichIntent = /(enrich|lengkapi email|cari email)/i.test(lower);
+  const coordIntent = /(repair koordinat|perbaiki koordinat)/i.test(lower);
+
+  // Hanya jalankan jika ada sinyal perintah yang jelas.
+  const hasCommand =
+    runIntent || reportIntent || settingsIntent || retryIntent || testIntent ||
+    enrichIntent || coordIntent;
+  // Hindari menjalankan robot hanya karena kata "kerja" muncul dalam pertanyaan
+  // analitis (mis. "peluang kerja").
+  const analyticOnly =
+    /(peluang|analisis|analisa|jelaskan|rekomendasi|prioritas|strategi|apa yang|bagaimana|kenapa|mengapa)/i.test(
+      lower,
+    ) && !/(jalankan|run|eksekusi|lakukan|kerjakan|maksimal|aktifkan|matikan)/i.test(lower);
+  if (!hasCommand || analyticOnly) {
+    return { reply: "", executed: false, actions };
+  }
+
+  const lines = [];
+  const before = snapshot?.stats || {};
+  // Balasan awal yang natural, bukan laporan kaku.
+  if (runIntent) {
+    lines.push(
+      "Baik, akan saya percepat. Beri saya waktu paling lama 2 menit agar seluruh tim dapat berjalan maksimal.",
+      "",
+      "Dalam 2 menit saya push Tim Klarifikasi agar datanya masuk ke Tim Publish, lalu report via Telegram dan masuk ke Prospek.",
+      "",
+    );
+  } else {
+    lines.push("AI Leader · Eksekusi Perintah", "", `Perintah: "${command}"`, "");
+    lines.push(
+      `Status tim sebelum: Finding ${before.finding ?? 0}, Klarifikasi ${before.clarification ?? 0}, Publish ${before.publish ?? 0}.`,
+      "",
+    );
+  }
+
+  try {
+    if (settingsIntent) {
+      const enable = !/(matikan|disable|jeda|pause|off)/i.test(lower);
+      if (snapshot?.settings?.owner_id) {
+        await updateRobotSettings(db, snapshot.settings.owner_id, {
+          enabled: enable,
+          autoPublish: true,
+        });
+        actions.push(`Robot ${enable ? "diaktifkan" : "dijeda"}`);
+        lines.push(`• Robot ${enable ? "diaktifkan (enabled=1, auto_publish=1)" : "dijeda (enabled=0)"}.`);
+      }
+    }
+
+    if (retryIntent) {
+      const result = await retryStuckTelegram(db, env, snapshot?.ownerId || "");
+      actions.push("Kirim ulang Telegram");
+      lines.push(`• ${result?.message || "Pesan macet diproses."}`);
+    }
+
+    if (testIntent) {
+      const result = await sendTestTelegram(db, env, snapshot?.ownerId || "");
+      actions.push("Tes Telegram");
+      lines.push(`• ${result?.message || "Tes Telegram selesai."}`);
+    }
+
+    if (enrichIntent) {
+      const result = await enrichCorporateEmails(db, 8);
+      actions.push("Enrich email");
+      lines.push(
+        `• Enrich email: ${result?.updated ?? 0} lead diperbarui, ${result?.checked ?? 0} diperiksa.`,
+      );
+    }
+
+    if (coordIntent) {
+      const result = await repairCorporateCoordinates(db, 20);
+      actions.push("Repair koordinat");
+      lines.push(
+        `• Repair koordinat: ${result?.updated ?? 0} lead diperbarui.`,
+      );
+    }
+
+    if (reportIntent) {
+      const result = await maybeSendDailyPublisherReport(db, env, snapshot?.settings, {
+        force: true,
+      });
+      actions.push("Laporan harian");
+      lines.push(
+        `• Laporan harian: ${result?.sent ? "dikirim ke Telegram." : result?.reason || "belum jatuh tempo."}`,
+      );
+    }
+
+    if (runIntent) {
+      const result = await runCorporateRobot(db, env, {
+        ownerId: snapshot?.ownerId || "",
+        limit: 12,
+        force: true,
+        source: "leader-chat",
+      });
+      actions.push("Jalankan robot");
+      if (result?.skipped) {
+        lines.push(`• Robot: ${result.reason || "dilewati."}`);
+      } else {
+        lines.push(
+          `• Robot: ${result?.checked ?? 0} lead diperiksa, ${result?.found ?? 0} ditemukan, ${result?.published ?? 0} dipublish, ${result?.prospectAdded ?? 0} masuk Prospek, ${result?.notified ?? 0} Telegram terkirim.`,
+        );
+        if (result?.remaining) {
+          lines.push(`  Sisa antrean: ${result.remaining}.`);
+        }
+      }
+      const afterStats = result?.status?.stats;
+      if (afterStats) {
+        lines.push(
+          `Status tim sekarang: Finding ${afterStats.finding ?? 0}, Klarifikasi ${afterStats.clarification ?? 0}, Publish ${afterStats.publish ?? 0}.`,
+        );
+      }
+    }
+
+    lines.push(
+      "",
+      "Robot tetap berjalan otomatis 24/7 via cron. Laporan Perusahaan/Sekolah/Hotel dikirim ke Telegram.",
+    );
+    return { reply: lines.join("\n"), executed: true, actions };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "unknown error";
+    console.error("ai_leader_execute_error", msg);
+    return {
+      reply: `AI Leader · Eksekusi gagal: ${msg}`,
+      executed: true,
+      actions,
+    };
+  }
 }
 
 export function buildLeaderReply(text, snapshot) {
@@ -1257,9 +1500,17 @@ async function processUpdate(
   const text = message.text || message.caption || "";
   if (!text) return false;
 
-  let answer = await actionReply(text, snapshot, env, db);
-  let plain = false;
+  // AI Leader kini dapat mengeksekusi perintah langsung (termasuk "Hai bro, ...").
+  let answer = "";
+  let plain = true;
   let aiTried = false;
+  const exec = await executeLeaderCommand(text, snapshot, env, db);
+  if (exec.executed && exec.reply) {
+    answer = exec.reply;
+  } else {
+    answer = await actionReply(text, snapshot, env, db);
+    plain = false;
+  }
   // Daftar lead per lokasi dijawab dari data, bukan model. Pertanyaan
   // "jelaskan hotel di Kab. Bogor" tetap harus menyebut nama dan kontak asli.
   if (!answer) answer = locationReply(snapshot, text);
@@ -1293,6 +1544,8 @@ async function processUpdate(
       "ai_leader_telegram_reply_error",
       result.error || "Telegram gagal mengirim balasan.",
     );
+  } else {
+    void appendLeaderMemory(db, text, answer);
   }
   return result.ok;
 }
