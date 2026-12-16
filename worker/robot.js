@@ -420,7 +420,7 @@ const JOB_SELECT = `
     j.contact_status, j.contact_confidence, j.contact_evidence, j.attempts,
     j.last_error, j.next_run_at, j.published_at, j.telegram_sent_at,
     j.updated_at AS job_updated_at,
-    l.id, l.name, l.city, l.area, l.category, l.email, l.phone, l.website,
+    l.id, l.name, l.city, l.area, l.category, l.email, l.phone, l.entity_phone, l.website,
     l.updated_at AS lead_updated_at,
     l.contact_name, l.contact_role, l.contact_url, l.contact_source,
     l.latitude, l.longitude, l.coordinate_address, l.coordinate_source,
@@ -1835,7 +1835,17 @@ export function buildTelegramMessage(lead) {
   const picNumber = picBound ? formatPicPhones(lead.phone, 2) : "";
   const rawEntityNumber = clean(lead.entityPhone);
   // Nomor perusahaan yang sama dengan nomor PIC tidak perlu ditulis dua kali.
-  const entityNumber = rawEntityNumber && phoneKey(rawEntityNumber) !== picKey ? rawEntityNumber : "";
+  // Data lama kadang menyimpan nomor PIC yang sama dengan akhiran lain;
+  // awalan yang sama tetap dianggap duplikat.
+  const rawEntityKey = phoneKey(rawEntityNumber);
+  const sameEntityNumber = Boolean(
+    rawEntityKey &&
+      picKey &&
+      (rawEntityKey === picKey ||
+        rawEntityKey.startsWith(picKey) ||
+        picKey.startsWith(rawEntityKey)),
+  );
+  const entityNumber = rawEntityNumber && !sameEntityNumber ? rawEntityNumber : "";
   const entityLabel = isMobilePhone(entityNumber)
     ? "HP perusahaan"
     : "Telp perusahaan";
