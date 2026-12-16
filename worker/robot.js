@@ -47,7 +47,12 @@ import {
   screeningConfigured,
   screenLeadSanctions,
 } from "./screening.js";
-import { formatPicPhones, isMobilePhone, validPicPhone } from "./phone.js";
+import {
+  formatPicPhones,
+  isMobilePhone,
+  parsePhoneNumbers,
+  validPicPhone,
+} from "./phone.js";
 import {
   sendWhatsAppTemplate,
   whatsappOutreachConfigured,
@@ -1794,8 +1799,8 @@ function phoneKey(value) {
 /**
  * Gate publish untuk Telegram, Prospek, dan audit data lama. Semua wajib:
  * nama PIC nyata, jabatan pengambil keputusan atau pimpinan IT/purchasing/
- * procurement, e-mail, nomor HP PIC terikat bukti satu halaman dan berbeda dari
- * nomor perusahaan, nomor perusahaan, serta koordinat entitas terverifikasi.
+ * procurement, e-mail, nomor HP PIC terikat bukti satu halaman, nomor
+ * perusahaan yang valid, serta koordinat entitas terverifikasi.
  * Status `verified` tetap dicatat sebagai mutu data dan tidak menggantikan
  * syarat-syarat di atas.
  */
@@ -1808,9 +1813,7 @@ export function leadReadyForPublish(lead = {}) {
       hasBoundPicPhoneEvidence(lead) &&
       picEvidenceMatchesLead(lead),
   );
-  const entityPhoneOk = Boolean(
-    clean(lead.entityPhone) && validPicPhone(lead.entityPhone),
-  );
+  const entityPhoneOk = parsePhoneNumbers(lead.entityPhone, 1).length > 0;
   return Boolean(
     sanitizePicName(lead.contactName) &&
       roleOk &&
@@ -1847,25 +1850,16 @@ export function buildTelegramMessage(lead) {
   const role = clean(lead.contactRole);
   // Nomor PIC adalah seluler yang bisa dihubungi langsung. Nomor entitas
   // (kantor/sekolah/hotel) ikut ditampilkan pada baris yang sama.
-  const picKey = phoneKey(lead.phone);
-  const entityKey = phoneKey(lead.entityPhone);
   const picBound = Boolean(
     hasBoundPicPhoneEvidence(lead) && picEvidenceMatchesLead(lead),
   );
-  const picNumber = picBound ? formatPicPhones(lead.phone, 2) : "";
-  const rawEntityNumber = clean(lead.entityPhone);
+  const picNumbers = parsePhoneNumbers(lead.phone, 2);
+  const picNumber = picBound ? picNumbers.join(" / ") : "";
+  const picKeys = new Set(picNumbers.map(phoneKey));
   // Nomor perusahaan yang sama dengan nomor PIC tidak perlu ditulis dua kali.
-  // Data lama kadang menyimpan nomor PIC yang sama dengan akhiran lain;
-  // awalan yang sama tetap dianggap duplikat.
-  const rawEntityKey = phoneKey(rawEntityNumber);
-  const sameEntityNumber = Boolean(
-    rawEntityKey &&
-      picKey &&
-      (rawEntityKey === picKey ||
-        rawEntityKey.startsWith(picKey) ||
-        picKey.startsWith(rawEntityKey)),
-  );
-  const entityNumber = rawEntityNumber && !sameEntityNumber ? rawEntityNumber : "";
+  const entityNumber = parsePhoneNumbers(lead.entityPhone, 2)
+    .filter((number) => !picKeys.has(phoneKey(number)))
+    .join(" / ");
   const entityLabel = isMobilePhone(entityNumber)
     ? "HP perusahaan"
     : "Telp perusahaan";
@@ -2903,14 +2897,23 @@ export async function publishLeadToProspect(db, ownerId, lead, options = {}) {
         coordinateSource:
           clean(lead.coordinateSource) || clean(prior.coordinateSource),
       };
+  const picPhoneNumbers = [];
+  const picPhoneSeen = new Set();
+  for (const candidate of [
+    ...parsePhoneNumbers(lead.phone, 2),
+    ...parsePhoneNumbers(lead.entityPhone, 2),
+  ]) {
+    const key = phoneKey(candidate);
+    if (!key || picPhoneSeen.has(key)) continue;
+    picPhoneSeen.add(key);
+    picPhoneNumbers.push(candidate);
+    if (picPhoneNumbers.length >= 2) break;
+  }
   const robotFields = {
     name: clean(lead.name),
     location,
     email: clean(lead.email) || clean(prior.email),
-    picPhone: [formatPicPhones(lead.phone, 2), clean(lead.entityPhone)]
-      .filter(Boolean)
-      .filter((value, index, list) => list.indexOf(value) === index)
-      .join(" / "),
+    picPhone: picPhoneNumbers.join(" / "),
     website: clean(lead.website) || clean(prior.website),
     contactName: sanitizePicName(lead.contactName),
     contactRole: clean(lead.contactRole) || clean(prior.contactRole),

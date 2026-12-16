@@ -48,6 +48,7 @@ import { screenLeadSanctions } from "./screening.js";
 import {
   formatPicPhones,
   isMobilePhone,
+  parsePhoneNumbers,
   selectEntityPhone,
   selectMobilePhone,
   selectPicPhones,
@@ -1193,14 +1194,15 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const panelPhoneCandidate = clean(
     [verifier.phone, contact.phone, deep.picPhone].filter(Boolean).join("; "),
   );
+  const existingEntityPhone = parsePhoneNumbers(lead.entityPhone, 2).join(" / ");
   const companyPhone =
-    clean(lead.entityPhone) ||
-    placePhone ||
+    existingEntityPhone ||
+    parsePhoneNumbers(placePhone, 1)[0] ||
     selectEntityPhone(panelPhoneCandidate) ||
-    clean(deep.companyPhone) ||
-    pageEntityPhone ||
+    parsePhoneNumbers(deep.companyPhone, 1)[0] ||
+    parsePhoneNumbers(pageEntityPhone, 1)[0] ||
     (!hasBoundPicPhoneEvidence(lead) && isMobilePhone(lead.phone)
-      ? clean(lead.phone)
+      ? parsePhoneNumbers(lead.phone, 1)[0] || ""
       : "") ||
     "";
   const entityPhone = companyPhone;

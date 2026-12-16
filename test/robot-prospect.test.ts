@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   AGENT_BLUEPRINT,
@@ -1874,6 +1875,180 @@ test("pembersihan menunggu Telegram dan mengulang hapus yang gagal sementara", a
     assert.equal(calls, 2);
     assert.equal(db.auditQueries, 1);
     assert.equal(JSON.parse(db.state.payload).companies.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("query job publish membaca kolom nomor perusahaan", () => {
+  const source = readFileSync(new URL("../worker/robot.js", import.meta.url), "utf8");
+  const select = source.match(/const JOB_SELECT = `([\s\S]*?)`;/)?.[1] || "";
+  assert.match(select, /\bl\.entity_phone\b/);
+});
+
+test("nomor PIC di Prospek dibersihkan dari duplikat dan potongan rusak", async () => {
+  const db = fakeStateDb({
+    companies: [],
+    quotes: [],
+    locations: ["Jakarta"],
+    profile: {},
+  });
+  const result = await publishLeadToProspect(db, "owner-1", {
+    ...publishReadyLead,
+    phone: "0856-892-3366",
+    entityPhone: "0856-892-3366 0812-6",
+    contactRole: "Notaris & PPAT",
+    email: "eva@contoh.co.id",
+    validationEvidence: [
+      "Nomor PIC 0856-892-3366 tercantum bersama PIC Budi Santoso pada https://contoh.co.id/kontak.",
+    ],
+  } as never);
+  assert.equal(result.added, true, result.reason);
+  const saved = JSON.parse(db.state.payload).companies[0];
+  assert.equal(saved.picPhone, "0856-892-3366");
+  assert.doesNotMatch(saved.picPhone, /0812-6/);
+});
+
+test("outbox cancelled dibuka ulang dan lead terkirim ke Telegram", async () => {
+  const leadId = "lead-cancel";
+  const row = auditRow(leadId);
+  const outbox = {
+    id: `${leadId}:lead_ready`,
+    lead_id: leadId,
+    message_type: "lead_ready",
+    status: "cancelled",
+    attempts: 0,
+    claimed_at: "",
+    sent_at: "",
+    telegram_message_id: "",
+    last_error: "Lead dikeluarkan dari Prospek.",
+    next_attempt_at: "",
+    last_attempt_at: "",
+    review_reason: "removed_incomplete",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+  };
+  const db = {
+    outbox,
+    prepare(sql: string) {
+      const query = sql.replace(/\s+/g, " ").trim();
+      let args: unknown[] = [];
+      const statement = {
+        bind(...next: unknown[]) {
+          args = next;
+          return statement;
+        },
+        async run() {
+          if (/^INSERT INTO corporate_telegram_outbox/.test(query)) {
+            return { meta: { changes: 0 } };
+          }
+          if (/^UPDATE corporate_telegram_outbox SET status = 'pending'/.test(query)) {
+            Object.assign(outbox, {
+              status: "pending",
+              attempts: 0,
+              claimed_at: "",
+              sent_at: "",
+              telegram_message_id: "",
+              last_error: "",
+              next_attempt_at: "",
+              last_attempt_at: "",
+              review_reason: "",
+              updated_at: String(args[0] || ""),
+            });
+            return { meta: { changes: 1 } };
+          }
+          if (/^UPDATE corporate_telegram_outbox SET status = 'sending'/.test(query)) {
+            outbox.status = "sending";
+            outbox.attempts += 1;
+            outbox.claimed_at = String(args[0] || "");
+            return { meta: { changes: 1 } };
+          }
+          if (/^UPDATE corporate_telegram_outbox SET status = 'sent'/.test(query)) {
+            outbox.status = "sent";
+            outbox.sent_at = String(args[0] || "");
+            outbox.telegram_message_id = String(args[1] || "");
+            outbox.updated_at = String(args[2] || "");
+            return { meta: { changes: 1 } };
+          }
+          if (/^UPDATE corporate_robot_jobs SET telegram_sent_at/.test(query)) {
+            return { meta: { changes: 1 } };
+          }
+          throw new Error(`SQL tulis tak terduga: ${query}`);
+        },
+        async first() {
+          if (/^SELECT \* FROM corporate_telegram_outbox WHERE id = \?/.test(query)) {
+            return { ...outbox };
+          }
+          return null;
+        },
+        async all() {
+          if (/^SELECT o\.id AS outbox_id/.test(query)) {
+            if (outbox.status !== "pending" && outbox.status !== "failed") {
+              return { results: [] };
+            }
+            return {
+              results: [
+                {
+                  ...row,
+                  outbox_id: outbox.id,
+                  outbox_lead_id: outbox.lead_id,
+                  message_type: outbox.message_type,
+                  outbox_status: outbox.status,
+                  outbox_attempts: outbox.attempts,
+                  outbox_sent_at: outbox.sent_at,
+                  telegram_message_id: outbox.telegram_message_id,
+                  outbox_error: outbox.last_error,
+                },
+              ],
+            };
+          }
+          throw new Error(`SQL baca tak terduga: ${query}`);
+        },
+      };
+      return statement;
+    },
+  };
+  let sentText = "";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    sentText = String(JSON.parse(String(init?.body || "{}")).text || "");
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, result: { message_id: 777 } }),
+    } as Response;
+  }) as typeof fetch;
+  try {
+    const result = await sendPublishTelegram(
+      db as never,
+      { lead_id: leadId, telegram_sent_at: "" } as never,
+      { TELEGRAM_BOT_TOKEN: "token-uji", TELEGRAM_CHAT_ID: "chat-1" } as never,
+      { telegram_chat_id: "chat-1" } as never,
+      {
+        id: leadId,
+        name: row.name,
+        city: row.city,
+        area: row.area,
+        category: row.category,
+        email: row.email,
+        phone: row.phone,
+        entityPhone: row.entity_phone,
+        contactName: row.contact_name,
+        contactRole: row.contact_role,
+        latitude: row.latitude,
+        longitude: row.longitude,
+        coordinateAddress: row.coordinate_address,
+        coordinateSource: row.coordinate_source,
+        validationStatus: row.validation_status,
+        validationEvidence: JSON.parse(String(row.validation_evidence)),
+        screeningStatus: row.screening_status,
+      } as never,
+    );
+    assert.equal(result.ok, true, result.error);
+    assert.match(sentText, /Budi Santoso/);
+    assert.equal(outbox.status, "sent");
+    assert.equal(outbox.telegram_message_id, "777");
+    assert.equal(outbox.attempts, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }

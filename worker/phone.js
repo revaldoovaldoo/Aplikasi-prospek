@@ -86,3 +86,48 @@ export function selectEntityPhone(value) {
 export function validPicPhone(value) {
   return Boolean(selectPicPhone(value));
 }
+
+/**
+ * Membersihkan nomor yang tersimpan di database atau Prospek.
+ * Memisahkan nomor yang tergabung, membuang potongan rusak, dan membuang
+ * duplikat berdasarkan digit yang dinormalkan.
+ */
+export function parsePhoneNumbers(value, limit = 2) {
+  const max = Math.max(1, Math.min(2, Number(limit) || 2));
+  const result = [];
+  const seen = new Set();
+  const add = (raw) => {
+    if (result.length >= max) return;
+    const text = clean(raw).replace(/^[^\d+]+|[^\d]+$/g, "").trim();
+    if (!text || !/^[+]?[\d\s().-]+$/.test(text)) return;
+    let digits = digitsOf(text);
+    if (digits.startsWith("620")) digits = `62${digits.slice(3)}`;
+    const local = digits.startsWith("62") ? `0${digits.slice(2)}` : digits;
+    if (local.length < 9 || local.length > 14) return;
+    if (!/^0[1-9]\d{7,12}$/.test(local)) return;
+    if (seen.has(local)) return;
+    seen.add(local);
+    result.push(text);
+  };
+  const raw = clean(value);
+  if (!raw) return [];
+  // Bentuk utuh seperti "0812 3456 7890" atau "+62 812-3456-7890"
+  // dipertahankan sebelum dipecah per spasi.
+  let digits = digitsOf(raw);
+  if (digits.startsWith("620")) digits = `62${digits.slice(3)}`;
+  const wholeLocal = digits.startsWith("62") ? `0${digits.slice(2)}` : digits;
+  if (
+    /^[+]?[\d\s().-]+$/.test(raw) &&
+    wholeLocal.length >= 9 &&
+    wholeLocal.length <= 14 &&
+    /^0[1-9]\d{7,12}$/.test(wholeLocal)
+  ) {
+    add(raw);
+    if (result.length > 0) return result;
+  }
+  for (const part of raw.split(/[\s;,/|]+/)) {
+    add(part);
+    if (result.length >= max) break;
+  }
+  return result;
+}
