@@ -338,6 +338,28 @@ function hasValidEmail(value) {
   return /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(clean(value));
 }
 
+const SITE_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const SITE_PHONE_RE = /(?:\+?62|0)[\d\s().-]{7,18}\d/g;
+
+function pickSiteEmail(text) {
+  const found = [];
+  for (const match of String(text || "").matchAll(SITE_EMAIL_RE)) {
+    const email = clean(match[0]).toLowerCase().replace(/[.,;:]+$/, "");
+    if (!hasValidEmail(email)) continue;
+    if (/\.(?:png|jpe?g|webp|gif|svg|css|js)$/i.test(email)) continue;
+    if (/@(?:example|sentry|wixpress|domain)\./i.test(email)) continue;
+    if (!found.includes(email)) found.push(email);
+  }
+  return found.find((email) => !GENERIC_EMAIL_RE.test(email)) || found[0] || "";
+}
+
+function pickSiteEntityPhone(text) {
+  const matches = [...String(text || "").matchAll(SITE_PHONE_RE)].map((match) =>
+    clean(match[0]),
+  );
+  return selectEntityPhone(matches.join("; ")) || "";
+}
+
 async function hasMxRecord(domain) {
   if (!domain) return null;
   try {
@@ -1115,7 +1137,13 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     clean([verifier.phone, contact.phone].filter(Boolean).join("; ")),
   );
   let deepContact = null;
-  if (website && (!panelPerson || !panelMobile)) {
+  if (
+    website &&
+    (!panelPerson ||
+      !panelMobile ||
+      !clean(verifier.email || contact.email) ||
+      !clean(lead.entityPhone || placePhone))
+  ) {
     deepContact = await deepContactLookup(env, website, {
       name: lead.name,
       city: lead.city,
@@ -1139,9 +1167,20 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const deep = deepContact?.answer || {};
   const results = panel.results || [];
   const openosint = await openosintPromise;
+  const deepCitationText = (deepContact?.citations || [])
+    .map((citation) => `${citation.title || ""} ${citation.text || ""}`)
+    .join(" ");
+  const contactPageText = `${site.text || ""} ${deepCitationText}`.trim();
+  const pageEmail = pickSiteEmail(contactPageText);
+  const pageEntityPhone = pickSiteEntityPhone(contactPageText);
 
   const email = clean(
-    verifier.email || contact.email || deep.email || lead.email || siniPlace?.email,
+    verifier.email ||
+      contact.email ||
+      deep.email ||
+      pageEmail ||
+      lead.email ||
+      siniPlace?.email,
   ).toLowerCase();
   // Petunjuk kandidat yang sudah dibaca dari sumber publik diprioritaskan,
   // lalu tetap diverifikasi terhadap halaman resmi. Nomor PIC hanya diambil
@@ -1156,6 +1195,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     placePhone ||
     selectEntityPhone(panelPhoneCandidate) ||
     clean(deep.companyPhone) ||
+    pageEntityPhone ||
     (!hasBoundPicPhoneEvidence(lead) && isMobilePhone(lead.phone)
       ? clean(lead.phone)
       : "") ||

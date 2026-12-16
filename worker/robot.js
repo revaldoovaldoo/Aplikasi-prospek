@@ -15,12 +15,13 @@
  */
 
 import {
+  CORPORATE_CITIES,
   companyEmailReady,
+  coordinateInRegion,
   coordinateReadyForPublish,
   exaAnswer,
   ensureCorporateSchema,
   hasBoundPicPhoneEvidence,
-  picProofPage,
   picEmailReady,
   picEvidenceMatchesLead,
   exaSearch,
@@ -39,7 +40,7 @@ import {
   repairCorporateCoordinates,
   researchCorporateLead,
 } from "./research.js";
-import { freeSourcesStatus } from "./freeSources.js";
+import { freeSourcesStatus, freeWebSearch } from "./freeSources.js";
 import { openosintConfigured } from "./openosint.js";
 import { askRobotLLM, robotLlmConfigured } from "./llm.js";
 import {
@@ -78,8 +79,8 @@ const MAX_APP_STATE_CHARS = 1_500_000;
 const TELEGRAM_STATUS_LABEL = "Need to call";
 
 /**
- * Struktur 8 agen sesuai bagan pengguna:
- * - Finding: 2 agen (Profil Entitas, Sinyal Publik);
+ * Struktur 9 agen sesuai bagan pengguna:
+ * - Finding: 3 agen (Profil Entitas, Sinyal Publik, Pencari Entitas Baru);
  * - Klarifikasi & Validasi: 4 agen (Scout, Contact Finder, Verifier, Screening);
  * - Publish: 2 agen (Kurir Telegram, Penulis Prospek).
  *
@@ -101,9 +102,16 @@ export const AGENT_BLUEPRINT = {
     {
       id: "finding-signals",
       name: "Finding Agent 2 · Sinyal Publik",
-      role: "Mencari sinyal internet, jaringan, dan ekspansi; LLM menyaring hasil yang benar-benar relevan; berbagi antrean dengan Agent 1 agar satu entitas tidak dicari dua kali.",
-      provider: "Exa Search",
-      tools: ["Exa Search", "Penilai Kebutuhan"],
+      role: "Mencari sinyal internet, jaringan, dan ekspansi; memakai sumber gratis lebih dulu lalu Exa bila perlu; berbagi antrean dengan Agent 1 agar satu entitas tidak dicari dua kali.",
+      provider: "Serper/Tavily/Firecrawl + Exa Search",
+      tools: ["Pencarian web gratis", "Exa Search", "Penilai Kebutuhan"],
+    },
+    {
+      id: "finding-discovery",
+      name: "Finding Agent 3 · Pencari Entitas Baru",
+      role: "Mencari perusahaan, sekolah, hotel, kafe, kampus, travel, dan tempat wisata baru lewat OpenStreetMap (Nominatim) secara bergilir per kota lalu memasukkannya ke antrean Finding.",
+      provider: "OpenStreetMap/Nominatim (gratis)",
+      tools: ["OpenStreetMap/Nominatim", "Antrean Finding"],
     },
   ],
   clarification: [
@@ -165,14 +173,20 @@ function agentStructure(env = {}, telegramConfigured = false) {
   const exa = Boolean(clean(env.EXA_API_KEY));
   const whatsapp = whatsappOutreachConfigured(env);
   return {
-    finding: AGENT_BLUEPRINT.finding.map((agent) => ({
-      ...agent,
-      active: agent.id === "finding-signals" ? exa : true,
-      provider:
-        agent.id === "finding-signals" && !exa
-          ? "Exa (belum aktif)"
-          : agent.provider,
-    })),
+    finding: AGENT_BLUEPRINT.finding.map((agent) => {
+      if (agent.id === "finding-discovery") {
+        return { ...agent, active: true };
+      }
+      if (agent.id === "finding-signals") {
+        const serper = Boolean(clean(env.SERPER_API_KEY));
+        return {
+          ...agent,
+          active: true,
+          provider: exa || serper ? agent.provider : "Firecrawl (tanpa kunci)",
+        };
+      }
+      return { ...agent, active: true };
+    }),
     clarification: AGENT_BLUEPRINT.clarification.map((agent) => {
       if (agent.id === "clarification-screening") {
         // OpenOSINT dan daftar sanksi berjalan native di Worker, tanpa API key
@@ -917,19 +931,8 @@ export function findingSearchQueries(lead = {}) {
   ];
 }
 
-/** Agen Finding 2: hanya mencari sumber publik lewat Exa; tidak membaca website. */
+/** Agen Finding 2: mencari sumber publik lewat sumber gratis, lalu Exa bila perlu. */
 async function runFindingSignalAgent(lead, env = {}, options = {}) {
-  if (!clean(env.EXA_API_KEY)) {
-    return {
-      id: "finding-signals",
-      name: "Sinyal Publik",
-      status: "disabled",
-      summary: "Exa belum aktif; agen sinyal publik tidak dijalankan.",
-      evidence: [],
-      results: [],
-      error: "",
-    };
-  }
   if (options.run === false) {
     return {
       id: "finding-signals",
@@ -942,15 +945,42 @@ async function runFindingSignalAgent(lead, env = {}, options = {}) {
     };
   }
 
-  const queries = findingSearchQueries(lead);
+  const queries = findingSearchQueries(lead).slice(0, 2);
   const searches = await Promise.all(
-    queries.map((query) => exaSearch(env, query, { numResults: 4 })),
+    queries.map(async (query) => {
+      let free = { results: [], error: "", provider: "" };
+      try {
+        free = await freeWebSearch(env, query, { numResults: 4 });
+      } catch (error) {
+        free = {
+          results: [],
+          error: error instanceof Error ? error.message : "Pencarian gratis gagal.",
+          provider: "",
+        };
+      }
+      const mapped = (free.results || []).map((item) => ({
+        title: item.title,
+        url: item.url,
+        highlights: [clean(item.snippet)].filter(Boolean),
+      }));
+      if (mapped.length > 0) return { results: mapped, error: "", provider: free.provider };
+      if (clean(env.EXA_API_KEY)) {
+        const exa = await exaSearch(env, query, { numResults: 4 });
+        if ((exa.results || []).length > 0) {
+          return { results: exa.results, error: "", provider: "Exa" };
+        }
+        return { results: [], error: exa.error || free.error || "", provider: "" };
+      }
+      return { results: [], error: free.error || "", provider: free.provider || "" };
+    }),
   );
   const results = [];
   const seen = new Set();
   let firstError = "";
+  const providers = new Set();
   for (const search of searches) {
     if (search.error && !firstError) firstError = search.error;
+    if (search.provider) providers.add(search.provider);
     for (const result of search.results || []) {
       const highlights = Array.isArray(result?.highlights) ? result.highlights : [];
       const text = clean(
@@ -973,8 +1003,8 @@ async function runFindingSignalAgent(lead, env = {}, options = {}) {
     status: results.length > 0 ? "ok" : "empty",
     summary:
       results.length > 0
-        ? `${results.length} hasil relevan dari ${queries.length} query Exa.`
-        : `Exa tidak menemukan hasil relevan dari ${queries.length} query.`,
+        ? `${results.length} hasil relevan dari ${queries.length} query (${[...providers].join(", ") || "sumber publik"}).`
+        : `Sumber publik tidak menemukan hasil relevan dari ${queries.length} query.`,
     evidence: results.slice(0, 4).map(
       (result) => `${result.source}: ${result.url || result.text.slice(0, 120)}`,
     ),
@@ -1529,7 +1559,7 @@ async function notifyPendingWhatsApp(db, env, settings, limit = 2) {
     if (!claim.meta?.changes) continue;
 
     const lead = rowToLead(row);
-    if (!telegramLeadReady(lead)) {
+    if (!leadReadyForPublish(lead)) {
       const error = "Nama PIC atau nomor PIC belum lolos gate WhatsApp.";
       await db
         .prepare(
@@ -1740,24 +1770,17 @@ function phoneKey(value) {
   return digits;
 }
 
-/** Nomor HP perusahaan (bukan nomor PIC) yang boleh dicantumkan bila PIC belum ada. */
-function companyMobilePhone(lead) {
-  for (const value of [lead.entityPhone, lead.phone]) {
-    const text = clean(value);
-    if (text && isMobilePhone(text)) return text;
-  }
-  return "";
-}
-
-function contactReadyForPublish(lead) {
-  // Syarat ketat: nama PIC nyata (bukan "Tidak ditemukan"), jabatan bukan
-  // resepsionis/CS, koordinat entitas, dan nomor HP. Nomor PIC hanya sah bila
-  // terikat ke nama PIC pada satu halaman bukti DAN bukan nomor perusahaan.
-  // Bila nomor PIC tidak ada, nomor HP perusahaan boleh dicantumkan dengan
-  // label "HP perusahaan", tidak pernah sebagai nomor PIC.
+/**
+ * Gate publish untuk Telegram, Prospek, dan audit data lama. Semua wajib:
+ * nama PIC nyata, jabatan pengambil keputusan atau pimpinan IT/purchasing/
+ * procurement, e-mail, nomor HP PIC terikat bukti satu halaman dan berbeda dari
+ * nomor perusahaan, nomor perusahaan, serta koordinat entitas terverifikasi.
+ * Status `verified` tetap dicatat sebagai mutu data dan tidak menggantikan
+ * syarat-syarat di atas.
+ */
+export function leadReadyForPublish(lead = {}) {
   const rawRole = clean(lead.contactRole);
-  const roleOk = !rawRole || (Boolean(sanitizePicRole(rawRole)) && isPicRole(rawRole));
-  const nameOk = Boolean(sanitizePicName(lead.contactName)) && roleOk;
+  const roleOk = Boolean(sanitizePicRole(rawRole)) && isPicRole(rawRole);
   const picKey = phoneKey(lead.phone);
   const entityKey = phoneKey(lead.entityPhone);
   const sameAsCompany = Boolean(picKey && entityKey && picKey === entityKey);
@@ -1768,47 +1791,27 @@ function contactReadyForPublish(lead) {
       hasBoundPicPhoneEvidence(lead) &&
       picEvidenceMatchesLead(lead),
   );
-  const companyMobile = companyMobilePhone(lead);
-  const companyPhoneProven = Boolean(
-    companyMobile && (Boolean(picProofPage(lead)) || Boolean(clean(lead.website))),
+  const entityPhoneOk = Boolean(
+    clean(lead.entityPhone) &&
+      validPicPhone(lead.entityPhone) &&
+      phoneKey(lead.entityPhone) !== picKey,
   );
   return Boolean(
-    nameOk &&
-      (picPhoneBound || companyPhoneProven) &&
-      // E-mail tidak menahan pengiriman: baris e-mail diisi placeholder atau
-      // label "e-mail perusahaan" bila yang ada hanya alamat umum.
+    sanitizePicName(lead.contactName) &&
+      roleOk &&
+      picPhoneBound &&
+      companyEmailReady(lead) &&
+      entityPhoneOk &&
       coordinateReadyForPublish(lead),
   );
 }
 
-function clarificationValid(lead) {
-  // Identitas PIC, nomor PIC yang terikat pada satu halaman, koordinat
-  // entitas, dan e-mail sudah diperiksa di contactReadyForPublish. Status
-  // `verified` tetap dicatat sebagai mutu data, tetapi tidak lagi menahan
-  // lead yang buktinya sudah lengkap dengan e-mail perusahaan.
-  return contactReadyForPublish(lead);
-}
-
-function telegramLeadReady(lead) {
-  // Pemilik meminta alur tanpa persetujuan: lead yang sudah menampilkan nama
-  // PIC, nomor, halaman bukti, dan koordinat langsung diterbitkan. Hasil
-  // screening tetap disimpan dan ditampilkan, tetapi tidak lagi menahan
-  // pengiriman.
-  return clarificationValid(lead);
-}
-
-function prospectLeadReady(lead) {
-  // Penulis Prospek menerima lead yang sama dengan Kurir Telegram. E-mail dan
-  // website boleh kosong, tetapi koordinat dan review screening harus lolos.
-  return telegramLeadReady(lead);
-}
-
 /**
- * Format tetap tujuh baris. Hanya nama PIC dan nomor PIC yang wajib; baris
- * lain yang belum tersedia diisi placeholder agar pesan tetap lengkap.
+ * Format tetap tujuh baris. Lead wajib lolos gate publish; kolom opsional yang
+ * belum tersedia diisi placeholder agar pesan tetap tujuh baris.
  */
 export function buildTelegramMessage(lead) {
-  if (!telegramLeadReady(lead)) return "";
+  if (!leadReadyForPublish(lead)) return "";
   const coordinate = resolveLeadCoordinates(lead);
   const mapsUrl = coordinate
     ? `https://www.google.com/maps?q=${coordinate.latitude.toFixed(6)},${coordinate.longitude.toFixed(6)}`
@@ -1837,20 +1840,15 @@ export function buildTelegramMessage(lead) {
       !(picKey && entityKey && picKey === entityKey),
   );
   const picNumber = picBound ? formatPicPhones(lead.phone, 2) : "";
-  const entityNumber =
-    clean(lead.entityPhone) || (!picBound ? formatPicPhones(lead.phone, 2) : "");
-  const phoneLabel = [
-    picNumber || TELEGRAM_PLACEHOLDER,
-    entityNumber && !picNumber.includes(entityNumber)
-      ? `HP perusahaan ${entityNumber}`
-      : "",
-  ]
+  const entityNumber = clean(lead.entityPhone);
+  const entityLabel = isMobilePhone(entityNumber)
+    ? "HP perusahaan"
+    : "Telp perusahaan";
+  const phoneLabel = [picNumber, entityNumber ? `${entityLabel} ${entityNumber}` : ""]
     .filter(Boolean)
     .join(" / ");
   const emailAddress = clean(lead.email);
-  const emailLabel = emailAddress
-    ? `${emailAddress}${picEmailReady(lead) ? "" : " (e-mail perusahaan)"}`
-    : TELEGRAM_PLACEHOLDER;
+  const emailLabel = `${emailAddress}${picEmailReady(lead) ? "" : " (e-mail perusahaan)"}`;
   return [
     `Nama ${entity} : ${escapeHtml(clean(lead.name) || TELEGRAM_PLACEHOLDER)}`,
     `Nama PIC : ${escapeHtml(sanitizePicName(lead.contactName))}${
@@ -2453,7 +2451,7 @@ export async function auditTelegramProspects(db, ownerId, preloadedCompanies) {
     } else if (row.job_stage === "publish_prospect") {
       queued += 1;
       continue;
-    } else if (!prospectLeadReady(auditRowToLead(row))) {
+    } else if (!leadReadyForPublish(auditRowToLead(row))) {
       // Rekonsiliasi hanya boleh mengantrekan ulang lead yang benar-benar lolos
       // gate Publish. Dulu syarat audit lebih longgar daripada gate, sehingga
       // lead ditarik kembali ke publish_prospect setiap tick, gagal gate, lalu
@@ -2797,7 +2795,7 @@ export async function publishLeadToProspect(db, ownerId, lead, options = {}) {
     if (!sanitizePicName(lead.contactName) || !validPicPhone(lead.phone)) {
       return { added: false, reason: "Nama PIC atau nomor PIC tidak tersedia." };
     }
-  } else if (!prospectLeadReady(lead)) {
+  } else if (!leadReadyForPublish(lead)) {
     return {
       added: false,
       reason:
@@ -3032,7 +3030,7 @@ export async function sendPublishTelegram(db, row, env, settings, lead) {
       error: "",
     };
   }
-  if (!telegramLeadReady(lead)) {
+  if (!leadReadyForPublish(lead)) {
     return {
       ok: false,
       configured,
@@ -3174,7 +3172,7 @@ async function advanceJob(db, row, env, settings, ownerId) {
       // Klarifikasi selesai bila nama PIC, nomor PIC, dan koordinat entitas
       // benar-benar tervalidasi—bukan hanya karena field-nya terisi. Stage
       // berikutnya hanya mengirim Telegram; stage ini tidak menulis Prospek.
-      if (telegramLeadReady(lead)) {
+      if (leadReadyForPublish(lead)) {
         found = true;
         stage = "publish_telegram";
         await updateJob(db, lead.id, {
@@ -3216,10 +3214,10 @@ async function advanceJob(db, row, env, settings, ownerId) {
     }
 
     if (stage === "publish_telegram") {
-      // Gate identitas cukup memakai clarificationValid: nama PIC, nomor PIC
-      // terikat satu halaman, e-mail (PIC atau perusahaan), koordinat entitas,
-      // dan screening. Status `verified` hanyalah mutu data tambahan.
-      if (!clarificationValid(lead)) {
+      // Gate publish: nama PIC, jabatan, nomor PIC terikat bukti, e-mail,
+      // nomor perusahaan, dan koordinat entitas. Status `verified` hanyalah
+      // mutu data tambahan.
+      if (!leadReadyForPublish(lead)) {
         attempts += 1;
         const exhausted = attempts >= 3;
         const nextStage = exhausted ? "paused" : "clarification";
@@ -3231,7 +3229,7 @@ async function advanceJob(db, row, env, settings, ownerId) {
           contact_evidence: JSON.stringify(contactEvidence),
           attempts,
           last_error:
-            "PIC, nomor PIC, atau koordinat entitas belum tervalidasi; lead dikembalikan ke Klarifikasi.",
+            "Nama PIC, jabatan, nomor PIC, e-mail, atau koordinat entitas belum lengkap; lead dikembalikan ke Klarifikasi.",
           next_run_at: exhausted ? addDays(1) : addMinutes(RESEARCH_RETRY_MINUTES),
         });
         return {
@@ -3249,30 +3247,6 @@ async function advanceJob(db, row, env, settings, ownerId) {
         if (!telegram.alreadySent) notified = 1;
       }
 
-      if (!prospectLeadReady(lead)) {
-        const exhausted = attempts >= 3;
-        const nextStage = exhausted ? "paused" : "clarification";
-        await updateJob(db, lead.id, {
-          stage: nextStage,
-          status: exhausted ? "waiting" : "needs_validation",
-          contact_status: contactStatus || "partial",
-          contact_confidence: contactConfidence,
-          contact_evidence: JSON.stringify(contactEvidence),
-          attempts,
-          last_error:
-            telegram.error ||
-            "Telegram selesai; nama PIC, nomor PIC, atau koordinat entitas belum lengkap.",
-          next_run_at: exhausted ? addDays(1) : addMinutes(RESEARCH_RETRY_MINUTES),
-        });
-        return {
-          found: false,
-          published: 0,
-          prospectAdded: 0,
-          notified,
-          job: await readJob(db, lead.id),
-        };
-      }
-
       stage = "publish_prospect";
       await updateJob(db, lead.id, {
         stage,
@@ -3288,10 +3262,8 @@ async function advanceJob(db, row, env, settings, ownerId) {
     }
 
     if (stage === "publish_prospect") {
-      // Gate identitas cukup memakai clarificationValid: nama PIC, nomor PIC
-      // terikat satu halaman, e-mail (PIC atau perusahaan), koordinat entitas,
-      // dan screening. Status `verified` hanyalah mutu data tambahan.
-      if (!clarificationValid(lead)) {
+      // Gate publish yang sama dengan Kurir Telegram.
+      if (!leadReadyForPublish(lead)) {
         attempts += 1;
         const exhausted = attempts >= 3;
         const nextStage = exhausted ? "paused" : "clarification";
@@ -3303,7 +3275,7 @@ async function advanceJob(db, row, env, settings, ownerId) {
           contact_evidence: JSON.stringify(contactEvidence),
           attempts,
           last_error:
-            "PIC, nomor PIC, atau koordinat entitas belum tervalidasi; lead dikembalikan ke Klarifikasi.",
+            "Nama PIC, jabatan, nomor PIC, e-mail, atau koordinat entitas belum lengkap; lead dikembalikan ke Klarifikasi.",
           next_run_at: exhausted ? addDays(1) : addMinutes(RESEARCH_RETRY_MINUTES),
         });
         return {
@@ -3315,29 +3287,6 @@ async function advanceJob(db, row, env, settings, ownerId) {
         };
       }
       // Agen Publish 2 — hanya menulis Prospek. Tidak mengirim Telegram.
-      if (!prospectLeadReady(lead)) {
-        const exhausted = attempts >= 3;
-        const nextStage = exhausted ? "paused" : "clarification";
-        await updateJob(db, lead.id, {
-          stage: nextStage,
-          status: exhausted ? "waiting" : "needs_validation",
-          contact_status: contactStatus || "partial",
-          contact_confidence: contactConfidence,
-          contact_evidence: JSON.stringify(contactEvidence),
-          attempts,
-          last_error:
-            "Nama PIC, nomor PIC, atau koordinat entitas belum lengkap; lead dikembalikan ke Klarifikasi.",
-          next_run_at: exhausted ? addDays(1) : addMinutes(RESEARCH_RETRY_MINUTES),
-        });
-        return {
-          found: false,
-          published: 0,
-          prospectAdded: 0,
-          notified,
-          job: await readJob(db, lead.id),
-        };
-      }
-
       const prospect = await publishProspectAgent(db, settings, ownerId, lead);
       if (!prospect.added && !prospect.updated) {
         attempts += 1;
@@ -3514,6 +3463,7 @@ function countGateBlockers(rows = []) {
     phone: 0,
     mobile: 0,
     email: 0,
+    companyPhone: 0,
     phoneEvidence: 0,
     coordinate: 0,
     validationStatus: 0,
@@ -3527,6 +3477,7 @@ function countGateBlockers(rows = []) {
     if (!validPicPhone(lead.phone)) blockers.phone += 1;
     if (!isMobilePhone(lead.phone)) blockers.mobile += 1;
     if (!(picEmailReady(lead) || companyEmailReady(lead))) blockers.email += 1;
+    if (!validPicPhone(lead.entityPhone)) blockers.companyPhone += 1;
     if (!hasBoundPicPhoneEvidence(lead) || !picEvidenceMatchesLead(lead)) {
       blockers.phoneEvidence += 1;
     }
@@ -4188,7 +4139,7 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     "Scheduler 24/7 memakai GitHub Actions OIDC; tidak perlu repository secret tambahan.",
   );
   notes.push(
-    "Struktur 8 agen: 2 Finding (Profil Entitas, Sinyal Publik), 4 Klarifikasi & Validasi (Scout, Contact Finder, Verifier, Screening & Gate), 2 Publish (Kurir Telegram, Penulis Prospek). Penilai Kebutuhan, OpenOSINT, dan daftar sanksi dipakai sebagai tool di dalam tim, bukan agen tambahan.",
+    "Struktur 9 agen: 3 Finding (Profil Entitas, Sinyal Publik, Pencari Entitas Baru), 4 Klarifikasi & Validasi (Scout, Contact Finder, Verifier, Screening & Gate), 2 Publish (Kurir Telegram, Penulis Prospek). Penilai Kebutuhan, OpenOSINT, dan daftar sanksi dipakai sebagai tool di dalam tim, bukan agen tambahan.",
   );
   notes.push(
     "Klarifikasi memakai Exa Answer, OpenOSINT native untuk DNS/DNS-over-HTTPS dan RDAP domain, serta screening sanksi bawaan Worker: daftar OFAC SDN/ALT dan UN Consolidated diunduh langsung tanpa API key, tanpa kuota, dan tanpa biaya. Finding memakai website publik gratis dan Exa Search. Tidak ada provider WormGPT/FraudGPT/GhostGPT/HackerGPT/Hexstrike.",
@@ -4200,8 +4151,8 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     "Agen WhatsApp tidak termasuk tim Publish lagi dan tidak diantrekan otomatis. Draft percakapan WhatsApp tetap ada di kode, tetapi baru dipakai manual supaya himpunan lead Telegram dan Prospek tidak berbeda.",
   );
   notes.push(
-    "Telegram mewajibkan nama PIC yang lolos gate (bukan resepsionis/customer service, bukan placeholder, bukan beberapa nama), peran yang bukan resepsionis/customer service, dan minimal satu nomor PIC valid. Sampai dua nomor (kontak perusahaan dan nomor PIC) ditampilkan pada baris Nomor PIC. E-mail atau website yang kosong memakai placeholder; koordinat selalu diisi dari titik entitas atau pusat wilayah lead. Pesan tetap tujuh baris.",
-    "Penulis Prospek memakai syarat yang sama dengan Kurir Telegram: lead yang sudah terkirim langsung ditambahkan ke Prospek meski e-mail atau website belum tersedia.",
+    "Telegram mewajibkan nama PIC pengambil keputusan/pimpinan IT atau purchasing, e-mail valid, nomor HP PIC yang terikat bukti satu halaman, dan nomor perusahaan yang berbeda dari nomor PIC. Bila salah satu tidak ada, lead tidak dikirim ke Telegram dan tidak masuk Prospek. Nomor PIC dan nomor perusahaan ditampilkan terpisah pada baris Nomor PIC. Koordinat selalu diisi dari titik entitas terverifikasi. Pesan tetap tujuh baris.",
+    "Penulis Prospek memakai syarat yang sama dengan Kurir Telegram: e-mail, nama PIC, nomor HP PIC, nomor perusahaan, dan koordinat wajib lengkap.",
   );
 
   // Dua agen Publish harus menerbitkan himpunan yang sama. Angka ini dihitung
@@ -4449,6 +4400,528 @@ export async function addRobotCandidates(db, candidates = []) {
   return { ok: ids.length > 0, ids, rejected };
 }
 
+const DISCOVERY_CATEGORIES = [
+  { key: "hotel", label: "hotel" },
+  { key: "school", label: "sekolah" },
+  { key: "cafe", label: "kafe" },
+  { key: "company", label: "perusahaan" },
+  { key: "university", label: "universitas" },
+  { key: "travel", label: "biro travel" },
+  { key: "tourism", label: "tempat wisata" },
+];
+const DISCOVERY_INTERVAL_MS = 30 * 60 * 1000;
+const NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search";
+function nominatimKind(row) {
+  return clean(row?.category || row?.class).toLowerCase();
+}
+
+const DISCOVERY_CATEGORY_RULES = {
+  hotel: (row) =>
+    nominatimKind(row) === "tourism" &&
+    /^(?:hotel|guest_house|hostel|motel)$/i.test(row?.type || ""),
+  cafe: (row) => nominatimKind(row) === "amenity" && /^cafe$/i.test(row?.type || ""),
+  school: (row) =>
+    nominatimKind(row) === "amenity" && /^(?:school|college)$/i.test(row?.type || ""),
+  university: (row) =>
+    nominatimKind(row) === "amenity" && /^university$/i.test(row?.type || ""),
+  travel: (row) =>
+    nominatimKind(row) === "office" && /^travel_agent$/i.test(row?.type || ""),
+  tourism: (row) =>
+    nominatimKind(row) === "tourism" &&
+    /^(?:attraction|viewpoint|museum|theme_park|zoo|aquarium|gallery|camp_site)$/i.test(
+      row?.type || "",
+    ),
+  company: (row) =>
+    nominatimKind(row) === "office" && !/^travel_agent$/i.test(row?.type || ""),
+};
+
+/** Giliran pencarian entitas baru: satu kota dan satu kategori per pemanggilan. */
+export function findingDiscoveryQuery(index = 0) {
+  const cursor = Math.abs(Math.floor(Number(index) || 0));
+  const city = CORPORATE_CITIES[cursor % CORPORATE_CITIES.length];
+  const category =
+    DISCOVERY_CATEGORIES[
+      Math.floor(cursor / CORPORATE_CITIES.length) % DISCOVERY_CATEGORIES.length
+    ];
+  return {
+    index: cursor,
+    city: city.name,
+    category: category.key,
+    query: `${category.label} ${city.name}`,
+  };
+}
+
+function stableHash(value) {
+  let hash = 2166136261;
+  for (const char of String(value || "")) {
+    hash ^= char.codePointAt(0) || 0;
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/** Ubah satu hasil Nominatim/OpenStreetMap menjadi lead calon Finding. */
+export function discoveryLeadFromNominatim(row, city, category) {
+  const rule = DISCOVERY_CATEGORY_RULES[category];
+  if (rule && !rule(row)) return null;
+  const name = clean(row?.name || clean(row?.display_name).split(",")[0]);
+  if (!name || name.length > 160) return null;
+  const latitude = Number(row?.lat);
+  const longitude = Number(row?.lon);
+  const hasCoordinate =
+    Number.isFinite(latitude) &&
+    Number.isFinite(longitude) &&
+    latitude >= -11.5 &&
+    latitude <= 6.5 &&
+    longitude >= 94 &&
+    longitude <= 142 &&
+    !(latitude === 0 && longitude === 0);
+  if (!hasCoordinate) return null;
+  if (coordinateInRegion(city, "", latitude, longitude, 0.15) === false) {
+    return null;
+  }
+  const osmType = clean(row?.osm_type).toLowerCase();
+  const osmId = clean(String(row?.osm_id ?? ""));
+  const address = clean(row?.display_name).slice(0, 300);
+  const slug = `${name}-${city}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 70);
+  const id = osmType && osmId
+    ? `osm:${osmType}/${osmId}`
+    : `nominatim:${slug}-${stableHash(`${name}|${address}|${city}`)}`;
+  const extra = row?.extratags || {};
+  const addr = row?.address || {};
+  const companyPhone = clean(
+    extra.phone || extra["contact:phone"] || extra["contact:mobile"] || extra.mobile,
+  );
+  const email = clean(extra.email || extra["contact:email"]).toLowerCase();
+  const website = clean(extra.website || extra["contact:website"] || extra.url);
+  return {
+    id,
+    name,
+    city,
+    area: clean(
+      addr.suburb ||
+        addr.village ||
+        addr.hamlet ||
+        addr.neighbourhood ||
+        addr.city_district ||
+        addr.district ||
+        addr.town ||
+        "",
+    ).slice(0, 80),
+    category,
+    email: /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(email) ? email : "",
+    phone: "",
+    entityPhone: validPicPhone(companyPhone) ? companyPhone : "",
+    website: /^https?:\/\//i.test(website) ? website : website ? `https://${website}` : "",
+    coordinateAddress: address,
+    coordinateSource:
+      osmType === "node"
+        ? "OpenStreetMap node"
+        : `OpenStreetMap ${osmType || "way"} (pusat elemen)`,
+    latitude,
+    longitude,
+  };
+}
+
+async function findingDiscoveryDue(db) {
+  const last = await readMeta(db, "finding_discovery_at").catch(() => "");
+  const at = Date.parse(last);
+  return !Number.isFinite(at) || Date.now() - at >= DISCOVERY_INTERVAL_MS;
+}
+
+/**
+ * Finding Agent 3: mencari entitas baru lewat OpenStreetMap/Nominatim (gratis
+ * tanpa kunci) secara bergilir per kota dan kategori, lalu memasukkan lead
+ * baru ke Corporate Engine dan antrean Finding.
+ */
+export async function runFindingDiscovery(db, env = {}, options = {}) {
+  if (!(await maintenanceDue(db, "finding_discovery_at", DISCOVERY_INTERVAL_MS))) {
+    return { skipped: true, added: 0 };
+  }
+  const cursorRow = await readMeta(db, "finding_discovery_cursor").catch(() => "0");
+  const cursor = Math.max(0, Math.floor(Number(cursorRow) || 0));
+  const target = findingDiscoveryQuery(cursor);
+  const city = CORPORATE_CITIES.find((item) => item.name === target.city);
+  if (!city) {
+    return { skipped: true, added: 0, reason: "Kota tidak dikenal." };
+  }
+  try {
+    const url = new URL(NOMINATIM_SEARCH_URL);
+    url.searchParams.set("q", target.query);
+    url.searchParams.set("format", "jsonv2");
+    url.searchParams.set("addressdetails", "1");
+    url.searchParams.set("extratags", "1");
+    url.searchParams.set("limit", "20");
+    url.searchParams.set("countrycodes", "id");
+    url.searchParams.set(
+      "viewbox",
+      `${city.bbox[1]},${city.bbox[2]},${city.bbox[3]},${city.bbox[0]}`,
+    );
+    url.searchParams.set("bounded", "1");
+    const response = await fetch(url.toString(), {
+      headers: {
+        "User-Agent": "QuoteDesk-ASNET-Robot/1.0 (Finding Agent)",
+        Accept: "application/json",
+      },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) {
+      console.error("finding_discovery_nominatim_error", response.status);
+      return {
+        skipped: false,
+        added: 0,
+        query: target.query,
+        error: `Nominatim HTTP ${response.status}.`,
+      };
+    }
+    const rows = await response.json().catch(() => null);
+    if (!Array.isArray(rows)) {
+      return {
+        skipped: false,
+        added: 0,
+        query: target.query,
+        error: "Nominatim mengembalikan data tidak valid.",
+      };
+    }
+    const limit = Math.max(1, Math.min(10, Number(options.limit) || 8));
+    const now = nowIso();
+    let added = 0;
+    let checked = 0;
+    for (const row of rows) {
+      if (added >= limit) break;
+      const lead = discoveryLeadFromNominatim(row, target.city, target.category);
+      if (!lead) continue;
+      checked += 1;
+      const existing = await db
+        .prepare(
+          `SELECT id FROM corporate_leads
+           WHERE id = ?
+              OR (lower(trim(name)) = lower(trim(?)) AND lower(trim(city)) = lower(trim(?)))
+           LIMIT 1`,
+        )
+        .bind(lead.id, lead.name, lead.city)
+        .first();
+      if (existing) continue;
+      await db
+        .prepare(
+          `INSERT INTO corporate_leads
+            (id, name, city, area, category, email, phone, entity_phone, website,
+             contact_name, contact_role, contact_url, contact_source, latitude,
+             longitude, coordinate_address, coordinate_source, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, '', '', '', '', ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          lead.id,
+          lead.name,
+          lead.city,
+          lead.area || "",
+          lead.category,
+          lead.email || "",
+          lead.entityPhone || "",
+          lead.website || "",
+          lead.latitude || 0,
+          lead.longitude || 0,
+          lead.coordinateAddress || "",
+          lead.coordinateSource || "",
+          now,
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO corporate_robot_jobs
+            (lead_id, stage, status, need_score, need_label, need_evidence,
+             contact_status, contact_confidence, contact_evidence, attempts,
+             last_error, next_run_at, published_at, telegram_sent_at, created_at, updated_at)
+           VALUES (?, 'finding', 'queued', 0, '', '[]', 'pending', 0, '[]', 0,
+                   '', ?, '', '', ?, ?)`,
+        )
+        .bind(lead.id, now, now, now)
+        .run();
+      added += 1;
+    }
+    await writeMeta(db, "finding_discovery_cursor", String(cursor + 1)).catch(
+      () => undefined,
+    );
+    return {
+      skipped: false,
+      added,
+      checked,
+      query: target.query,
+      city: target.city,
+      category: target.category,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "unknown error";
+    console.error("finding_discovery_error", message);
+    return {
+      skipped: false,
+      added: 0,
+      query: target.query,
+      error: message,
+    };
+  }
+}
+
+const PUBLISH_CLEANUP_KEY = "publish_cleanup_v2";
+
+async function readPublishCleanupState(db) {
+  const raw = await readMeta(db, PUBLISH_CLEANUP_KEY).catch(() => "");
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function publishCleanupDue(db) {
+  const state = await readPublishCleanupState(db);
+  if (!state || !state.doneAt) return true;
+  return Number(state.remainingDeletes || 0) > 0;
+}
+
+const PERMANENT_DELETE_ERROR_RE =
+  /can't be deleted|message_id_invalid|message to delete not found|message not found|chat not found|bot was blocked|not enough rights/i;
+
+/** Hapus pesan Telegram lama untuk lead yang sudah dikeluarkan dari Prospek. */
+async function deleteRemovedTelegramMessages(db, env, settings, limit) {
+  const pending = await db
+    .prepare(
+      `SELECT id, telegram_message_id FROM corporate_telegram_outbox
+       WHERE status = 'cancelled' AND review_reason = 'removed_incomplete'
+         AND telegram_message_id <> ''
+       ORDER BY updated_at ASC LIMIT ?`,
+    )
+    .bind(limit)
+    .all();
+  const rows = pending.results || [];
+  const countPending = async () => {
+    const row = await db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM corporate_telegram_outbox
+         WHERE status = 'cancelled' AND review_reason = 'removed_incomplete'
+           AND telegram_message_id <> ''`,
+      )
+      .first();
+    return Number(row?.total || 0);
+  };
+  if (!rows.length) return { deleted: 0, failed: 0, remaining: 0, skipped: false };
+  const config = telegramConfig(env, settings);
+  if (!config.configured) {
+    return {
+      deleted: 0,
+      failed: 0,
+      remaining: await countPending(),
+      skipped: true,
+      error: "Telegram belum diatur; pesan lama tidak dapat dihapus.",
+    };
+  }
+  let deleted = 0;
+  let failed = 0;
+  for (const row of rows) {
+    const messageId = Number(row.telegram_message_id) || 0;
+    let ok = false;
+    let permanent = !messageId;
+    let description = messageId ? "" : "ID pesan kosong.";
+    if (messageId) {
+      try {
+        const response = await fetch(
+          `https://api.telegram.org/bot${config.token}/deleteMessage`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chat_id: config.chatId, message_id: messageId }),
+            signal: AbortSignal.timeout(10_000),
+          },
+        );
+        const body = await response.json().catch(() => null);
+        ok = Boolean(response.ok && body?.ok !== false);
+        if (!ok) {
+          description =
+            typeof body?.description === "string"
+              ? body.description
+              : "Telegram menolak hapus pesan.";
+          permanent = PERMANENT_DELETE_ERROR_RE.test(description);
+        }
+      } catch (error) {
+        description = error instanceof Error ? error.message : "Gagal menghapus pesan.";
+      }
+    }
+    if (ok) deleted += 1;
+    else failed += 1;
+    // Galat sementara (jaringan, 5xx, 429) menyimpan ID pesan agar dicoba lagi.
+    const clearMessageId = ok || permanent;
+    await db
+      .prepare(
+        `UPDATE corporate_telegram_outbox
+         SET ${clearMessageId ? "telegram_message_id = '', " : ""}last_error = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        ok
+          ? "Pesan Telegram dihapus karena lead belum lengkap."
+          : `Pesan Telegram tidak dapat dihapus: ${description}`.slice(0, 300),
+        nowIso(),
+        row.id,
+      )
+      .run()
+      .catch(() => undefined);
+  }
+  return { deleted, failed, remaining: await countPending(), skipped: false };
+}
+
+/**
+ * Audit sekali: lead robot yang sudah terbit tetapi belum lolos gate publish
+ * dikeluarkan dari Prospek, dikembalikan ke Klarifikasi, dan pesan Telegramnya
+ * dibatalkan lalu dihapus bertahap.
+ */
+export async function cleanupIncompletePublished(
+  db,
+  env = {},
+  ownerId = "",
+  settings = null,
+  options = {},
+) {
+  let state = await readPublishCleanupState(db);
+  if (!state || !state.doneAt) {
+    const rows = await db
+      .prepare(
+        `${AUDIT_SENT_SELECT}
+         WHERE j.published_at <> '' OR j.telegram_sent_at <> ''
+            OR j.stage IN ('done', 'publish_prospect', 'publish_telegram')
+            OR EXISTS (SELECT 1 FROM corporate_telegram_outbox o
+                       WHERE o.lead_id = j.lead_id AND o.status = 'sent')
+         ORDER BY l.name ASC`,
+      )
+      .all();
+    const list = rows.results || [];
+    const passingIds = new Set();
+    const failingIds = [];
+    for (const row of list) {
+      const lead = auditRowToLead(row);
+      if (leadReadyForPublish(lead)) passingIds.add(lead.id);
+      else failingIds.push(lead.id);
+    }
+
+    let removedCompanies = 0;
+    if (ownerId) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const appRow = await db
+          .prepare("SELECT payload, revision FROM app_state WHERE user_id = ?")
+          .bind(ownerId)
+          .first();
+        if (!appRow?.payload) break;
+        let data;
+        try {
+          data = JSON.parse(appRow.payload);
+        } catch {
+          break;
+        }
+        if (!Array.isArray(data?.companies)) break;
+        const quotedCompanyIds = new Set(
+          (Array.isArray(data.quotes) ? data.quotes : [])
+            .filter((quote) => clean(quote?.quoteFile))
+            .map((quote) => clean(quote?.companyId)),
+        );
+        const kept = data.companies.filter((company) => {
+          if (!isRobotProspectCompany(company)) return true;
+          // Samakan dengan prune di browser: Prospek yang sudah punya PDF
+          // penawaran tidak dihapus agar riwayat quote tidak yatim.
+          if (quotedCompanyIds.has(clean(company?.id))) return true;
+          return passingIds.has(clean(company?.sourceLeadId));
+        });
+        const removed = data.companies.length - kept.length;
+        if (removed === 0) break;
+        const payload = JSON.stringify({ ...data, companies: kept });
+        if (payload.length > MAX_APP_STATE_CHARS) break;
+        const result = await db
+          .prepare(
+            `UPDATE app_state SET payload = ?, revision = revision + 1, updated_at = ?
+             WHERE user_id = ? AND revision = ?`,
+          )
+          .bind(payload, nowIso(), ownerId, appRow.revision)
+          .run();
+        if (result.meta?.changes) {
+          removedCompanies = removed;
+          break;
+        }
+      }
+      await invalidateProspectState(db, ownerId);
+    }
+
+    const now = nowIso();
+    const nextRunAt = addHours(2);
+    const failedMessage =
+      "Lead dikeluarkan dari Prospek dan Telegram karena belum lolos gate publish; data wajib dilengkapi ulang.";
+    for (let index = 0; index < failingIds.length; index += 25) {
+      const chunk = failingIds.slice(index, index + 25);
+      const marks = chunk.map(() => "?").join(", ");
+      await db.batch([
+        db
+          .prepare(
+            `UPDATE corporate_robot_jobs
+             SET stage = 'clarification', status = 'needs_validation', attempts = 0,
+                 published_at = '', telegram_sent_at = '', last_error = ?,
+                 next_run_at = ?, updated_at = ?
+             WHERE lead_id IN (${marks})`,
+          )
+          .bind(failedMessage, nextRunAt, now, ...chunk),
+        db
+          .prepare(
+            `UPDATE corporate_telegram_outbox
+             SET status = 'cancelled', review_reason = 'removed_incomplete',
+                 claimed_at = '', sent_at = '', next_attempt_at = '',
+                 last_error = ?, updated_at = ?
+             WHERE lead_id IN (${marks})
+               AND status IN ('sent', 'pending', 'failed', 'needs_review', 'uncertain')`,
+          )
+          .bind(failedMessage, now, ...chunk),
+      ]);
+    }
+    const cancelled = await db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM corporate_telegram_outbox
+         WHERE status = 'cancelled' AND review_reason = 'removed_incomplete'`,
+      )
+      .first();
+    const pendingMessages = await db
+      .prepare(
+        `SELECT COUNT(*) AS total FROM corporate_telegram_outbox
+         WHERE status = 'cancelled' AND review_reason = 'removed_incomplete'
+           AND telegram_message_id <> ''`,
+      )
+      .first();
+    state = {
+      doneAt: now,
+      scanned: list.length,
+      removedLeads: failingIds.length,
+      keptLeads: passingIds.size,
+      removedCompanies,
+      cancelledTelegram: Number(cancelled?.total || 0),
+      remainingDeletes: Number(pendingMessages?.total || 0),
+      deletedMessages: 0,
+      failedDeletes: 0,
+    };
+    await writeMeta(db, PUBLISH_CLEANUP_KEY, JSON.stringify(state));
+  }
+
+  const limit = Math.max(1, Math.min(25, Number(options.deleteLimit) || 20));
+  const result = await deleteRemovedTelegramMessages(db, env, settings, limit);
+  state.deletedMessages = Number(state.deletedMessages || 0) + result.deleted;
+  state.failedDeletes = Number(state.failedDeletes || 0) + result.failed;
+  state.remainingDeletes = result.remaining;
+  if (result.skipped) state.deleteSkipped = result.error || "Telegram belum diatur.";
+  else delete state.deleteSkipped;
+  await writeMeta(db, PUBLISH_CLEANUP_KEY, JSON.stringify(state));
+  return { ...state, lastDeleteBatch: result };
+}
+
 /**
  * Menjalankan satu batch. Satu lead diproses melewati finding, klarifikasi,
  * dan publish sekaligus agar hasilnya langsung terlihat. `limit` membatasi
@@ -4521,9 +4994,17 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
   if (requestedLeadIds.length === 0) {
     const due = await robotDueWorkCounts(db, env);
     if (due.jobs + due.outbox + due.screening === 0) {
+      const discoveryReady = await findingDiscoveryDue(db).catch(() => false);
+      const cleanupReady = await publishCleanupDue(db).catch(() => false);
       const lastMaintenance = await readMeta(db, "robot_last_maintenance");
       const age = lastMaintenance ? Date.now() - Date.parse(lastMaintenance) : NaN;
-      if (Number.isFinite(age) && age >= 0 && age < ROBOT_MAINTENANCE_MS) {
+      if (
+        !discoveryReady &&
+        !cleanupReady &&
+        Number.isFinite(age) &&
+        age >= 0 &&
+        age < ROBOT_MAINTENANCE_MS
+      ) {
         return {
           skipped: true,
           reason: "Tidak ada antrean jatuh tempo; pemeliharaan berikutnya dalam 1 jam.",
@@ -4561,6 +5042,8 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
   let prospectRestore = null;
   let coordinateRepair = null;
   let screeningBackfill = null;
+  let findingDiscovery = null;
+  let publishCleanup = null;
   const updated = [];
 
   try {
@@ -4582,8 +5065,33 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
     });
     notified += preflight.sent;
 
+    if (await publishCleanupDue(db).catch(() => false)) {
+      publishCleanup = await cleanupIncompletePublished(
+        db,
+        env,
+        ownerId,
+        settings,
+        { deleteLimit: 20 },
+      ).catch((error) => {
+        console.error(
+          "corporate_robot_publish_cleanup_error",
+          error instanceof Error ? error.message : "unknown error",
+        );
+        return null;
+      });
+    }
+
     await ensureJobs(db);
     const pausedHeal = await healPausedJobs(db).catch(() => ({ requeued: 0 }));
+    findingDiscovery = await runFindingDiscovery(db, env, { limit: 8 }).catch(
+      (error) => {
+        console.error(
+          "corporate_robot_finding_discovery_error",
+          error instanceof Error ? error.message : "unknown error",
+        );
+        return null;
+      },
+    );
     // Perbaiki titik pusat wilayah yang tersisa secara bertahap. Ini tidak
     // memakai panel AI dan tidak mengubah status validasi lead.
     coordinateRepair = (await maintenanceDue(
@@ -4883,6 +5391,7 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       prospectRestore,
       coordinateRepair,
       screeningBackfill,
+      findingDiscovery,
       updated,
       // Tick cron tidak memakai status lengkap; membangunnya memindai beberapa
       // tabel lagi setiap dua menit. Hanya panggilan dari panel yang perlu.

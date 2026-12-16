@@ -550,7 +550,19 @@ test("sanitizePicName menolak label resepsionis dan customer service", () => {
   assert.equal(sanitizePicName("Admin Tuti"), "");
   assert.equal(isPicRole("Staf Resepsionis"), false);
   assert.equal(isPicRole("Customer Service"), false);
+  assert.equal(isPicRole("Staf Administrasi"), false);
   assert.equal(isPicRole("General Manager"), true);
+  assert.equal(isPicRole("IT Manager"), true);
+  assert.equal(isPicRole("Kepala Purchasing"), true);
+  assert.equal(isPicRole("Procurement Manager"), true);
+  assert.equal(isPicRole(""), false);
+  assert.equal(isPicRole("Supervisor"), false);
+  assert.equal(isPicRole("Staf IT"), false);
+  assert.equal(isPicRole("IT Support"), false);
+  assert.equal(isPicRole("Purchasing Staff"), false);
+  assert.equal(isPicRole("Admin IT"), false);
+  assert.equal(isPicRole("IT Supervisor"), true);
+  assert.equal(isPicRole("Kepala IT"), true);
 });
 
 test("sanitizePicName menolak placeholder dan nama perusahaan", () => {

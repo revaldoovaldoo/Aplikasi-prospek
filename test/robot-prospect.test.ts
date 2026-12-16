@@ -5,6 +5,9 @@ import {
   auditProspectTelegramHistory,
   auditTelegramProspects,
   buildTelegramMessage,
+  cleanupIncompletePublished,
+  discoveryLeadFromNominatim,
+  findingDiscoveryQuery,
   findingSearchQueries,
   publishLeadToProspect,
   reconcileDue,
@@ -22,6 +25,7 @@ import {
 import {
   isCorporateLeadAddable,
   isLeadPublishable,
+  isRobotCompanyPublishable,
   pruneIncompleteRobotCompanies,
   scrubRobotCompanyCoordinates,
   screeningBadgeView,
@@ -44,6 +48,64 @@ test("Finding memakai query upgrade dan query khusus kategori", () => {
   assert.match(hotel.join(" "), /upgrade|peningkatan|pengadaan/i);
   assert.match(hotel.join(" "), /meeting room|ballroom|property management/i);
   assert.match(school.join(" "), /lab komputer|CBT|smart school/i);
+});
+
+test("Finding Agent 3 membuat query bergilir untuk kota dan kategori", () => {
+  const first = findingDiscoveryQuery(0);
+  assert.equal(first.city, "Jakarta");
+  assert.equal(first.category, "hotel");
+  assert.match(first.query, /hotel Jakarta/i);
+  const next = findingDiscoveryQuery(15);
+  assert.equal(next.category, "school");
+  assert.match(next.query, /sekolah Jakarta/i);
+});
+
+test("hasil OpenStreetMap menjadi lead calon dengan nomor perusahaan terpisah", () => {
+  const lead = discoveryLeadFromNominatim(
+    {
+      name: "Hotel Baru",
+      display_name: "Jl. Contoh 1, Jakarta",
+      class: "tourism",
+      type: "hotel",
+      lat: "-6.2",
+      lon: "106.8",
+      osm_type: "node",
+      osm_id: 12345,
+      extratags: {
+        phone: "021-555-7777",
+        website: "hotelbaru.id",
+        email: "info@hotelbaru.id",
+      },
+      address: { suburb: "Menteng" },
+    },
+    "Jakarta",
+    "hotel",
+  );
+  assert.equal(lead?.name, "Hotel Baru");
+  assert.equal(lead?.category, "hotel");
+  assert.equal(lead?.area, "Menteng");
+  assert.equal(lead?.phone, "");
+  assert.equal(lead?.entityPhone, "021-555-7777");
+  assert.equal(lead?.website, "https://hotelbaru.id");
+  assert.equal(lead?.email, "info@hotelbaru.id");
+  assert.equal(lead?.id, "osm:node/12345");
+  assert.equal(lead?.coordinateSource, "OpenStreetMap node");
+  assert.equal(
+    discoveryLeadFromNominatim(
+      { name: "Di Luar Wilayah", class: "tourism", type: "hotel", lat: "1", lon: "100" },
+      "Jakarta",
+      "hotel",
+    ),
+    null,
+  );
+  assert.equal(
+    discoveryLeadFromNominatim(
+      { name: "Bukan Hotel", class: "amenity", type: "cafe", lat: "-6.2", lon: "106.8" },
+      "Jakarta",
+      "hotel",
+    ),
+    null,
+  );
 });
 
 test("Penilai kebutuhan tidak meloloskan hotel hanya karena menyebut wifi", () => {
@@ -152,6 +214,7 @@ test("Kurir Telegram menolak nama resepsionis, placeholder, dan beberapa nama", 
     category: "hotel",
     email: "budi@contoh.co.id",
     phone: "08123456789",
+    entityPhone: "021-555-1234",
     latitude: -6.2,
     longitude: 106.8,
     coordinateSource: "OpenStreetMap node",
@@ -256,8 +319,10 @@ const lead = {
   category: "hotel",
   email: "budi@hotelexample.com",
   phone: "+62 812-3456-7890",
+  entityPhone: "021-555-1234",
   website: "",
   contactName: "Budi",
+  contactRole: "IT Manager",
   validationStatus: "verified",
   latitude: -6.6,
   longitude: 106.8,
@@ -469,7 +534,7 @@ test("Penulis Prospek mempertahankan field lama saat data baru kosong", async ()
   assert.equal(data.companies[0].website, "https://hotel.example.com");
 });
 
-test("Penulis Prospek menerima lead tanpa e-mail", async () => {
+test("Penulis Prospek menolak lead tanpa e-mail", async () => {
   const db = fakeStateDb({
     companies: [],
     quotes: [],
@@ -481,9 +546,8 @@ test("Penulis Prospek menerima lead tanpa e-mail", async () => {
     validationStatus: "partial",
     email: "",
   });
-  // E-mail tidak lagi menahan terbit; nomor PIC dan koordinat tetap wajib.
-  assert.equal(result.added, true, result.reason);
-  assert.equal(db.state.updated, true);
+  assert.equal(result.added, false);
+  assert.equal(db.state.updated, false);
 });
 
 test("Penulis Prospek menolak lead tanpa nama atau nomor PIC", async () => {
@@ -552,7 +616,7 @@ function fakeAuditDb(companies: Record<string, unknown>[], rows: Record<string, 
 test("Audit Telegram menjelaskan lead yang belum masuk Prospek", async () => {
   const rows = [
     { lead_id: "in", name: "Hotel A", contact_name: "Ani", phone: "081234567890", job_stage: "done" },
-    { lead_id: "eligible", name: "Hotel B", contact_name: "Budi Santoso", contact_role: "IT Manager", phone: "081234567891", email: "budi@hotelb.co.id", validation_status: "verified", validation_evidence: JSON.stringify(["Nomor PIC 081234567891 tercantum bersama PIC Budi Santoso pada https://hotelb.co.id/kontak."]), screening_status: "clear", job_stage: "done", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
+    { lead_id: "eligible", name: "Hotel B", contact_name: "Budi Santoso", contact_role: "IT Manager", phone: "081234567891", entity_phone: "021-555-1111", email: "budi@hotelb.co.id", validation_status: "verified", validation_evidence: JSON.stringify(["Nomor PIC 081234567891 tercantum bersama PIC Budi Santoso pada https://hotelb.co.id/kontak."]), screening_status: "clear", job_stage: "done", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
     { lead_id: "queued", name: "Hotel C", contact_name: "Cici", phone: "081234567892", job_stage: "publish_prospect", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
     { lead_id: "no-pic", name: "Hotel D", contact_name: "", phone: "081234567893", job_stage: "paused" },
     { lead_id: "bad-phone", name: "Hotel E", contact_name: "Eka", phone: "", job_stage: "paused" },
@@ -640,7 +704,7 @@ test("Audit terbalik memisahkan Prospek lama dan antrean yang tidak sinkron", as
 
 test("Rekonsiliasi hanya memasukkan lead terkirim yang memenuhi syarat", async () => {
   const rows = [
-    { lead_id: "eligible", name: "Hotel B", contact_name: "Budi Santoso", contact_role: "IT Manager", phone: "081234567891", email: "budi@hotelb.co.id", validation_status: "verified", validation_evidence: JSON.stringify(["Nomor PIC 081234567891 tercantum bersama PIC Budi Santoso pada https://hotelb.co.id/kontak."]), screening_status: "clear", job_stage: "done", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
+    { lead_id: "eligible", name: "Hotel B", contact_name: "Budi Santoso", contact_role: "IT Manager", phone: "081234567891", entity_phone: "021-555-1111", email: "budi@hotelb.co.id", validation_status: "verified", validation_evidence: JSON.stringify(["Nomor PIC 081234567891 tercantum bersama PIC Budi Santoso pada https://hotelb.co.id/kontak."]), screening_status: "clear", job_stage: "done", city: "Jakarta", latitude: -6.2, longitude: 106.8, coordinate_source: "OpenStreetMap node" },
     { lead_id: "no-pic", name: "Hotel D", contact_name: "", phone: "081234567893", job_stage: "paused" },
   ];
   const db = fakeAuditDb([], rows);
@@ -754,6 +818,7 @@ test("Kurir Telegram menerima e-mail perusahaan dengan label", () => {
     contactRole: "IT Manager",
     phone: "08123456789",
     email: "info@contoh.co.id",
+    entityPhone: "081299998888",
     latitude: -6.59,
     longitude: 106.8,
     coordinateSource: "OpenStreetMap node",
@@ -765,6 +830,7 @@ test("Kurir Telegram menerima e-mail perusahaan dengan label", () => {
     ],
   });
   assert.match(message, /info@contoh\.co\.id \(e-mail perusahaan\)/);
+  assert.match(message, /Nomor PIC : 08123456789 \/ HP perusahaan 081299998888/);
   assert.match(message, /Status : Need to call/);
 });
 
@@ -784,13 +850,14 @@ test("Kurir Telegram menolak koordinat yang belum dikonfirmasi", () => {
   assert.equal(message, "");
 });
 
-test("Prospek robot tidak dibuang hanya karena e-mail/website kosong", () => {
+test("Prospek robot lama yang belum lengkap dibuang dari daftar", () => {
   const robot = {
     id: "co_robot_1",
     name: "Hotel Contoh",
     contactName: "Budi",
-    picPhone: "081234567890",
-    email: "",
+    contactRole: "IT Manager",
+    picPhone: "081234567890 / 0215551234",
+    email: "budi@hotelexample.com",
     website: "",
     sourceLeadId: "lead-1",
     source: "Corporate Engine · Robot AI",
@@ -1122,6 +1189,7 @@ const publishReadyLead = {
   category: "company",
   email: "budi.santoso@contoh.co.id",
   phone: "081234567890",
+  entityPhone: "021-555-1234",
   contactName: "Budi Santoso",
   contactRole: "IT Manager",
   latitude: -6.6,
@@ -1188,23 +1256,49 @@ test("status partial tidak menahan lead yang bukti identitasnya lengkap", async 
   assert.equal(result.added, true, result.reason);
 });
 
-test("e-mail perusahaan diterima, e-mail kosong memakai placeholder", async () => {
+test("e-mail perusahaan diterima, e-mail kosong ditolak", async () => {
   const company = await publishLeadToProspect(
     emptyProspectDb(),
     "owner-1",
     { ...publishReadyLead, email: "info@contoh.co.id" } as never,
   );
   assert.equal(company.added, true, company.reason);
-  const empty = await publishLeadToProspect(
-    emptyProspectDb(),
-    "owner-1",
-    { ...publishReadyLead, email: "" } as never,
-  );
-  assert.equal(empty.added, true, empty.reason);
-  assert.match(
+  await expectPublishBlocked("e-mail kosong", { ...publishReadyLead, email: "" });
+  assert.equal(
     buildTelegramMessage({ ...publishReadyLead, email: "" } as never),
-    /Alamat E-mail : Belum tersedia/,
+    "",
   );
+});
+
+test("publish menolak lead tanpa nomor perusahaan atau dengan peran non-PIC", async () => {
+  await expectPublishBlocked("nomor perusahaan kosong", {
+    ...publishReadyLead,
+    entityPhone: "",
+  });
+  await expectPublishBlocked("peran resepsionis", {
+    ...publishReadyLead,
+    contactRole: "Staf Resepsionis",
+  });
+  await expectPublishBlocked("jabatan kosong", {
+    ...publishReadyLead,
+    contactRole: "",
+  });
+  await expectPublishBlocked("jabatan operator", {
+    ...publishReadyLead,
+    contactRole: "Operator",
+  });
+  await expectPublishBlocked("jabatan staf IT", {
+    ...publishReadyLead,
+    contactRole: "Staf IT",
+  });
+  await expectPublishBlocked("jabatan IT support", {
+    ...publishReadyLead,
+    contactRole: "IT Support",
+  });
+  await expectPublishBlocked("jabatan supervisor tanpa divisi", {
+    ...publishReadyLead,
+    contactRole: "Supervisor",
+  });
 });
 
 test("publish menolak lead verified dengan nomor PIC kosong atau tidak valid", async () => {
@@ -1236,7 +1330,7 @@ test("publish menolak lead verified dengan nama PIC kosong atau placeholder", as
   });
 });
 
-test("nomor HP perusahaan dicantumkan bila nomor PIC belum ditemukan", async () => {
+test("lead tanpa nomor PIC ditolak walau ada nomor perusahaan", async () => {
   const lead = {
     ...publishReadyLead,
     phone: "",
@@ -1246,14 +1340,14 @@ test("nomor HP perusahaan dicantumkan bila nomor PIC belum ditemukan", async () 
       "Nomor PIC tidak terbukti terikat ke nama PIC pada satu halaman resmi; nomor kantor/CS tidak dipakai.",
     ],
   };
-  const message = buildTelegramMessage(lead as never);
-  assert.match(message, /Nomor PIC : Belum tersedia \/ HP perusahaan 08118080204/);
+  assert.equal(buildTelegramMessage(lead as never), "");
   const result = await publishLeadToProspect(
     emptyProspectDb(),
     "owner-1",
     lead as never,
   );
-  assert.equal(result.added, true, result.reason);
+  assert.equal(result.added, false);
+  assert.equal(result.updated, undefined);
 });
 
 test("nomor HP perusahaan tidak lolos sebagai nomor PIC walau ada bukti lama", async () => {
@@ -1263,15 +1357,13 @@ test("nomor HP perusahaan tidak lolos sebagai nomor PIC walau ada bukti lama", a
     entityPhone: "+62 812-3456-7890",
     contactUrl: "https://contoh.co.id/kontak",
   };
-  const message = buildTelegramMessage(lead as never);
-  assert.match(message, /Nomor PIC : Belum tersedia \/ HP perusahaan \+62 812-3456-7890/);
-  assert.doesNotMatch(message, /Nomor PIC : 081234567890/);
+  assert.equal(buildTelegramMessage(lead as never), "");
   const result = await publishLeadToProspect(
     emptyProspectDb(),
     "owner-1",
     lead as never,
   );
-  assert.equal(result.added, true, result.reason);
+  assert.equal(result.added, false);
 });
 
 test("nomor HP perusahaan tidak boleh dikirim sebagai nomor PIC", () => {
@@ -1284,8 +1376,7 @@ test("nomor HP perusahaan tidak boleh dikirim sebagai nomor PIC", () => {
       "Nomor PIC tidak terbukti terikat ke nama PIC pada satu halaman resmi; nomor kantor/CS tidak dipakai.",
     ],
   } as never);
-  assert.match(message, /Nomor PIC : Belum tersedia \/ HP perusahaan 08118080204/);
-  assert.doesNotMatch(message, /Nomor PIC : 08118080204/);
+  assert.equal(message, "");
 });
 
 test("publish menolak bukti satu halaman yang menyebut orang lain", async () => {
@@ -1325,11 +1416,13 @@ test("Publish menyimpan hasil screening sehingga record bisa diaudit ulang", asy
   assert.match(saved.screeningEvidence[0], /402/);
   // Audit ulang memakai fungsi gate yang sama terhadap record yang tersimpan.
   const auditDb = emptyProspectDb();
+  const [picPhone, companyPhone] = String(saved.picPhone || "").split(" / ");
   const audit = await publishLeadToProspect(auditDb, "owner-1", {
     id: saved.sourceLeadId,
     name: saved.name,
     email: saved.email,
-    phone: saved.picPhone,
+    phone: picPhone,
+    entityPhone: companyPhone,
     contactName: saved.contactName,
     contactRole: saved.contactRole,
     latitude: saved.latitude,
@@ -1367,10 +1460,11 @@ test("lead dengan review OpenSanctions belum dikonfirmasi ditahan dari Prospek",
   );
 });
 
-test("Struktur tim Robot AI mengikuti bagan 2 / 4 / 2", () => {
-  assert.equal(AGENT_BLUEPRINT.finding.length, 2);
+test("Struktur tim Robot AI mengikuti bagan 3 / 4 / 2", () => {
+  assert.equal(AGENT_BLUEPRINT.finding.length, 3);
   assert.equal(AGENT_BLUEPRINT.clarification.length, 4);
   assert.equal(AGENT_BLUEPRINT.publish.length, 2);
+  assert.ok(AGENT_BLUEPRINT.finding.some((agent) => agent.id === "finding-discovery"));
   assert.deepEqual(
     AGENT_BLUEPRINT.publish.map((agent) => agent.id),
     ["publish-telegram", "publish-prospect"],
@@ -1393,6 +1487,7 @@ test("Laporan Publisher Agent 1 berisi tujuh baris dan status Need to call", () 
     contactName: "Budi Santoso",
     contactRole: "IT Manager",
     phone: "08123456789",
+    entityPhone: "021-555-1234",
     email: "budi@contoh.co.id",
     website: "https://contoh.co.id",
     latitude: -6.59,
@@ -1413,4 +1508,371 @@ test("Laporan Publisher Agent 1 berisi tujuh baris dan status Need to call", () 
   assert.match(lines[3], /^Alamat E-mail : budi@contoh\.co\.id$/);
   assert.match(lines[5], /^Titik Koordinat : https:\/\/www\.google\.com\/maps\?q=/);
   assert.equal(lines[6], "Status : Need to call");
+});
+
+test("prune Prospek memakai jabatan PIC yang sama ketatnya dengan worker", () => {
+  const base = {
+    id: "co_robot_1",
+    name: "Hotel Contoh",
+    contactName: "Budi Santoso",
+    contactRole: "IT Manager",
+    picPhone: "081234567890 / 0215551234",
+    email: "budi@hotelexample.com",
+    sourceLeadId: "lead-1",
+    source: "Corporate Engine · Robot AI",
+  };
+  assert.equal(isRobotCompanyPublishable(base as never), true);
+  for (const role of ["Staf IT", "IT Support", "Resepsionis IT", "Admin Purchasing", "Supervisor", ""]) {
+    assert.equal(
+      isRobotCompanyPublishable({ ...base, contactRole: role } as never),
+      false,
+      `jabatan ${role || "kosong"} harus ditolak`,
+    );
+  }
+  for (const role of ["Kepala IT", "IT Supervisor", "Procurement Manager", "Direktur"]) {
+    assert.equal(
+      isRobotCompanyPublishable({ ...base, contactRole: role } as never),
+      true,
+      `jabatan ${role} harus diterima`,
+    );
+  }
+});
+
+function auditRow(leadId: string, overrides: Record<string, unknown> = {}) {
+  return {
+    lead_id: leadId,
+    name: `PT ${leadId}`,
+    city: "Kab. Bogor",
+    area: "Ciawi",
+    category: "company",
+    email: "budi@contoh.co.id",
+    phone: "081234567890",
+    entity_phone: "021-555-1234",
+    website: "https://contoh.co.id",
+    contact_name: "Budi Santoso",
+    contact_role: "IT Manager",
+    contact_url: "https://contoh.co.id/kontak",
+    contact_source: "Website resmi",
+    latitude: -6.6,
+    longitude: 106.8,
+    coordinate_address: "Ciawi",
+    coordinate_source: "OpenStreetMap node",
+    validation_status: "verified",
+    validation_evidence: JSON.stringify([
+      "Nomor PIC 081234567890 tercantum bersama PIC Budi Santoso pada https://contoh.co.id/kontak.",
+    ]),
+    validated_at: "2026-12-01T00:00:00Z",
+    ai_confidence: 0.9,
+    screening_status: "clear",
+    screening_evidence: "[]",
+    screening_checked_at: "",
+    screening_reviewed_at: "",
+    screening_reviewed_by: "",
+    job_stage: "done",
+    job_attempts: 0,
+    job_last_error: "",
+    ...overrides,
+  };
+}
+
+function fakeCleanupDb(input: {
+  rows: Record<string, unknown>[];
+  companies: Record<string, unknown>[];
+  quotes?: Record<string, unknown>[];
+}) {
+  const meta: Record<string, string> = {};
+  const state = {
+    payload: JSON.stringify({
+      companies: input.companies,
+      quotes: input.quotes || [],
+      locations: ["Jakarta"],
+      profile: {},
+    }),
+    revision: 1,
+  };
+  const jobs = new Map(
+    input.rows.map((row) => [
+      String(row.lead_id),
+      {
+        stage: String(row.job_stage || "done"),
+        published_at: "2026-12-01T00:00:00Z",
+        telegram_sent_at: "2026-12-01T00:00:00Z",
+        last_error: "",
+      },
+    ]),
+  );
+  const outbox = input.rows.map((row, index) => ({
+    id: `${String(row.lead_id)}:lead`,
+    lead_id: String(row.lead_id),
+    status: "sent",
+    review_reason: "",
+    telegram_message_id: String(100 + index + 1),
+    last_error: "",
+  }));
+  let auditQueries = 0;
+
+  function prepare(sql: string, args: unknown[] = []): Record<string, unknown> {
+    const query = sql.replace(/\s+/g, " ").trim();
+    const statement = {
+      sql: query,
+      args,
+      bind(...next: unknown[]) {
+        return prepare(sql, next);
+      },
+      async run() {
+        if (/^INSERT INTO corporate_meta/.test(query)) {
+          meta[String(args[0])] = String(args[1]);
+          return { meta: { changes: 1 } };
+        }
+        if (/^UPDATE app_state SET payload/.test(query)) {
+          if (Number(args[3]) !== state.revision) return { meta: { changes: 0 } };
+          state.payload = String(args[0]);
+          state.revision += 1;
+          return { meta: { changes: 1 } };
+        }
+        if (/^UPDATE corporate_robot_jobs/.test(query)) {
+          const leadIds = args.slice(3).map(String);
+          for (const leadId of leadIds) {
+            const job = jobs.get(leadId);
+            if (!job) continue;
+            job.stage = "clarification";
+            job.published_at = "";
+            job.telegram_sent_at = "";
+            job.last_error = String(args[0] || "");
+          }
+          return { meta: { changes: leadIds.length } };
+        }
+        if (/^UPDATE corporate_telegram_outbox SET status = 'cancelled'/.test(query)) {
+          const leadIds = args.slice(2).map(String);
+          for (const row of outbox) {
+            if (!leadIds.includes(row.lead_id)) continue;
+            row.status = "cancelled";
+            row.review_reason = "removed_incomplete";
+            row.last_error = String(args[0] || "");
+          }
+          return { meta: { changes: leadIds.length } };
+        }
+        if (/^UPDATE corporate_telegram_outbox SET/.test(query)) {
+          const row = outbox.find((item) => item.id === String(args[2]));
+          if (row) {
+            if (query.includes("telegram_message_id = ''")) row.telegram_message_id = "";
+            row.last_error = String(args[0] || "");
+          }
+          return { meta: { changes: row ? 1 : 0 } };
+        }
+        throw new Error(`SQL tulis tak terduga: ${query}`);
+      },
+      async all() {
+        if (query.includes("WHERE j.published_at <> ''")) {
+          auditQueries += 1;
+          return { results: input.rows };
+        }
+        if (/^SELECT id, telegram_message_id FROM corporate_telegram_outbox/.test(query)) {
+          const limit = Number(args[0] || 20);
+          return {
+            results: outbox
+              .filter(
+                (row) =>
+                  row.status === "cancelled" &&
+                  row.review_reason === "removed_incomplete" &&
+                  row.telegram_message_id !== "",
+              )
+              .slice(0, limit)
+              .map((row) => ({ id: row.id, telegram_message_id: row.telegram_message_id })),
+          };
+        }
+        throw new Error(`SQL baca tak terduga: ${query}`);
+      },
+      async first() {
+        if (/^SELECT value FROM corporate_meta WHERE key = \?/.test(query)) {
+          const value = meta[String(args[0])];
+          return value === undefined ? null : { value };
+        }
+        if (/^SELECT payload, revision FROM app_state/.test(query)) {
+          return { payload: state.payload, revision: state.revision };
+        }
+        if (/^SELECT COUNT\(\*\) AS total FROM corporate_telegram_outbox/.test(query)) {
+          const pendingOnly = query.includes("telegram_message_id <> ''");
+          return {
+            total: outbox.filter(
+              (row) =>
+                row.status === "cancelled" &&
+                row.review_reason === "removed_incomplete" &&
+                (!pendingOnly || row.telegram_message_id !== ""),
+            ).length,
+          };
+        }
+        throw new Error(`SQL first tak terduga: ${query}`);
+      },
+    };
+    return statement;
+  }
+
+  return {
+    meta,
+    state,
+    jobs,
+    outbox,
+    get auditQueries() {
+      return auditQueries;
+    },
+    prepare(sql: string) {
+      return prepare(sql);
+    },
+    async batch(statements: { run: () => Promise<unknown> }[]) {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      return results;
+    },
+  };
+}
+
+test("pembersihan mengeluarkan lead lama gagal gate dari Prospek dan membatalkan Telegram", async () => {
+  const rows = [
+    auditRow("lead-pass"),
+    auditRow("lead-fail", { contact_role: "Staf IT" }),
+    auditRow("lead-quoted", { email: "" }),
+  ];
+  const base = {
+    name: "PT Contoh",
+    source: "Corporate Engine · Robot AI",
+    contactName: "Budi Santoso",
+    contactRole: "IT Manager",
+    picPhone: "081234567890 / 021-555-1234",
+    email: "budi@contoh.co.id",
+  };
+  const companies = [
+    { ...base, id: "co_pass", sourceLeadId: "lead-pass" },
+    { ...base, id: "co_fail", sourceLeadId: "lead-fail", contactRole: "Staf IT" },
+    { ...base, id: "co_quoted", sourceLeadId: "lead-quoted" },
+    { id: "co_manual", name: "Manual", source: "Input manual" },
+  ];
+  const quotes = [{ id: "q-1", companyId: "co_quoted", quoteFile: "penawaran.pdf" }];
+  const db = fakeCleanupDb({ rows, companies, quotes });
+  const calls: number[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body || "{}"));
+    calls.push(Number(body.message_id));
+    assert.match(String(url), /deleteMessage$/);
+    if (Number(body.message_id) === 102) {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+    }
+    return {
+      ok: false,
+      status: 400,
+      json: async () => ({
+        ok: false,
+        description: "Bad Request: message can't be deleted for everyone",
+      }),
+    } as Response;
+  }) as typeof fetch;
+
+  try {
+    const result = await cleanupIncompletePublished(
+      db,
+      { TELEGRAM_BOT_TOKEN: "token-uji" },
+      "owner-1",
+      { telegram_chat_id: "chat-1" },
+      { deleteLimit: 20 },
+    );
+    assert.equal(result.scanned, 3);
+    assert.equal(result.keptLeads, 1);
+    assert.equal(result.removedLeads, 2);
+    assert.equal(result.removedCompanies, 1);
+    assert.equal(result.cancelledTelegram, 2);
+    assert.equal(result.deletedMessages, 1);
+    assert.equal(result.failedDeletes, 1);
+    assert.equal(result.remainingDeletes, 0);
+    assert.deepEqual(calls, [102, 103]);
+
+    const saved = JSON.parse(db.state.payload);
+    assert.deepEqual(saved.companies.map((company) => company.id), [
+      "co_pass",
+      "co_quoted",
+      "co_manual",
+    ]);
+    assert.equal(db.jobs.get("lead-pass")?.stage, "done");
+    assert.equal(db.jobs.get("lead-fail")?.stage, "clarification");
+    assert.equal(db.jobs.get("lead-fail")?.published_at, "");
+    assert.equal(db.jobs.get("lead-fail")?.telegram_sent_at, "");
+    assert.equal(db.jobs.get("lead-quoted")?.stage, "clarification");
+
+    const byLead = Object.fromEntries(db.outbox.map((row) => [row.lead_id, row]));
+    assert.equal(byLead["lead-pass"].status, "sent");
+    assert.equal(byLead["lead-fail"].status, "cancelled");
+    assert.equal(byLead["lead-fail"].review_reason, "removed_incomplete");
+    assert.equal(byLead["lead-quoted"].review_reason, "removed_incomplete");
+    assert.equal(byLead["lead-fail"].telegram_message_id, "");
+    assert.equal(byLead["lead-quoted"].telegram_message_id, "");
+    assert.match(byLead["lead-fail"].last_error, /dihapus/);
+    assert.match(byLead["lead-quoted"].last_error, /tidak dapat dihapus/);
+
+    const state = JSON.parse(db.meta.publish_cleanup_v2);
+    assert.equal(state.removedLeads, 2);
+    assert.equal(state.removedCompanies, 1);
+    assert.equal(state.remainingDeletes, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("pembersihan menunggu Telegram dan mengulang hapus yang gagal sementara", async () => {
+  const rows = [auditRow("lead-retry", { contact_role: "" })];
+  const companies = [
+    {
+      id: "co_retry",
+      name: "PT Retry",
+      source: "Corporate Engine · Robot AI",
+      sourceLeadId: "lead-retry",
+    },
+  ];
+  const db = fakeCleanupDb({ rows, companies });
+  const originalFetch = globalThis.fetch;
+  let mode: "throw" | "ok" = "throw";
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (mode === "throw") throw new Error("network down");
+    return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+  }) as typeof fetch;
+
+  try {
+    const skipped = await cleanupIncompletePublished(db, {}, "owner-1", null, {});
+    assert.equal(skipped.deletedMessages, 0);
+    assert.equal(skipped.remainingDeletes, 1);
+    assert.match(skipped.deleteSkipped, /Telegram belum diatur/);
+    assert.equal(db.outbox[0].telegram_message_id, "101");
+    assert.equal(calls, 0);
+
+    const transient = await cleanupIncompletePublished(
+      db,
+      { TELEGRAM_BOT_TOKEN: "token-uji" },
+      "owner-1",
+      { telegram_chat_id: "chat-1" },
+      {},
+    );
+    assert.equal(transient.failedDeletes, 1);
+    assert.equal(transient.remainingDeletes, 1);
+    assert.equal(db.outbox[0].telegram_message_id, "101");
+    assert.match(db.outbox[0].last_error, /network down/);
+
+    mode = "ok";
+    const retried = await cleanupIncompletePublished(
+      db,
+      { TELEGRAM_BOT_TOKEN: "token-uji" },
+      "owner-1",
+      { telegram_chat_id: "chat-1" },
+      {},
+    );
+    assert.equal(retried.deletedMessages, 1);
+    assert.equal(retried.remainingDeletes, 0);
+    assert.equal(retried.deleteSkipped, undefined);
+    assert.equal(db.outbox[0].telegram_message_id, "");
+    assert.equal(calls, 2);
+    assert.equal(db.auditQueries, 1);
+    assert.equal(JSON.parse(db.state.payload).companies.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

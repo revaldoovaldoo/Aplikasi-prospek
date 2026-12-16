@@ -1463,8 +1463,11 @@ function phoneScore(number, label) {
   return value;
 }
 
+// Hanya pimpinan/pengambil keputusan atau kepala/manager/lead IT, purchasing,
+// dan procurement. Staf, teknisi, dan admin bukan PIC. Pola ini harus sama
+// dengan ROBOT_DECISION_ROLE_RE di src/lib/corporate.ts.
 const IT_ROLE_RE =
-  /\b(?:chief technology officer|cto|head of (?:it|ict|technology)|kepala (?:divisi )?(?:it|ict|teknologi informasi)|(?:it|ict|edp|information technology|teknologi informasi)\s+(?:manager|manajer|head|lead|supervisor|support|staff|specialist|officer|administrator|admin|engineer|security|infrastructure)|(?:manager|manajer)\s+(?:it|ict)|network\s+(?:engineer|administrator|admin)|system administrator|sysadmin|help ?desk|technical support|support teknis|teknisi)\b/i;
+  /\b(?:chief (?:executive|operating|financial|technology|information) officer|ceo|cto|cio|coo|cfo|owner|pemilik|founder|pendiri|direktur(?: utama)?|director|presiden director|president director|general manager|general manajer|manager|manajer|kepala|head|pimpinan|principal|rektor|rector|(?:(?:it|ict|edp|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)\s+(?:lead|supervisor|koordinator|coordinator))|(?:(?:lead|supervisor|koordinator|coordinator)\s+(?:it|ict|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)))\b/i;
 const ROLE_QUALIFIER_RE =
   /((?:senior|junior|lead|head|chief|assistant|deputy|vice|general|manager|manajer|kepala|koordinator|coordinator|supervisor|officer|staff|specialist|engineer|administrator|admin|support|teknisi)\s+)$/i;
 const GENERIC_NAME_WORDS = new Set([
@@ -1691,7 +1694,8 @@ function hasMultipleNames(value) {
 /** Peran yang jelas bukan PIC, seperti resepsionis atau customer service. */
 export function isPicRole(value) {
   const role = clean(value);
-  return !role || !NON_PIC_ROLE_RE.test(role);
+  if (!role || NON_PIC_ROLE_RE.test(role)) return false;
+  return IT_ROLE_RE.test(role);
 }
 
 /**

@@ -467,15 +467,16 @@ export async function deepContactLookup(env = {}, website = "", options = {}) {
       "Jawab HANYA satu objek JSON tanpa penjelasan.",
     user: [
       `Entitas: ${clean(options.name) || "entitas"}${options.city ? `, ${clean(options.city)}` : ""}.`,
-      "Tugas: temukan nama PIC (pimpinan/pengelola) dan nomor HP/WhatsApp PIC yang tercantum di halaman. " +
+      "Tugas: temukan nama PIC (pemilik, pimpinan, direktur, manager, kepala/manager IT, atau kepala/manager purchasing/procurement), " +
+        "jabatan, e-mail, nomor HP/WhatsApp PIC, dan nomor perusahaan yang tercantum di halaman. " +
         "Isi picPhone HANYA dengan nomor HP/WhatsApp yang tertulis dekat nama atau jabatan PIC. " +
         "Nomor HP perusahaan, nomor kantor, atau nomor CS diisi ke companyPhone, bukan picPhone. " +
-        "Bila nomor PIC tidak ada, kosongkan picPhone.",
+        "Bila nomor PIC tidak ada, kosongkan picPhone. Bila e-mail tidak ada, kosongkan email.",
       'Schema JSON: {"personName":"","role":"","picPhone":"","companyPhone":"","email":"","sourceUrl":""}',
       "Sumber halaman:",
       sourceText.slice(0, 7000),
     ].join("\n"),
-    maxTokens: 420,
+    maxTokens: 480,
     temperature: 0,
   });
   if (!llm.ok) {
