@@ -1467,7 +1467,7 @@ function phoneScore(number, label) {
 // dan procurement. Staf, teknisi, dan admin bukan PIC. Pola ini harus sama
 // dengan ROBOT_DECISION_ROLE_RE di src/lib/corporate.ts.
 const IT_ROLE_RE =
-  /\b(?:chief (?:executive|operating|financial|technology|information) officer|ceo|cto|cio|coo|cfo|owner|pemilik|founder|pendiri|direktur(?: utama)?|director|presiden director|president director|general manager|general manajer|manager|manajer|kepala|head|pimpinan|principal|rektor|rector|(?:(?:it|ict|edp|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)\s+(?:lead|supervisor|koordinator|coordinator))|(?:(?:lead|supervisor|koordinator|coordinator)\s+(?:it|ict|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)))\b/i;
+  /\b(?:chief (?:executive|operating|financial|technology|information) officer|ceo|cto|cio|coo|cfo|owner|pemilik|pengelola|notaris|ppat|founder|pendiri|direktur(?: utama)?|director|presiden director|president director|general manager|general manajer|manager|manajer|kepala|head|pimpinan|principal|rektor|rector|(?:(?:it|ict|edp|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)\s+(?:lead|supervisor|koordinator|coordinator))|(?:(?:lead|supervisor|koordinator|coordinator)\s+(?:it|ict|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)))\b/i;
 const ROLE_QUALIFIER_RE =
   /((?:senior|junior|lead|head|chief|assistant|deputy|vice|general|manager|manajer|kepala|koordinator|coordinator|supervisor|officer|staff|specialist|engineer|administrator|admin|support|teknisi)\s+)$/i;
 const GENERIC_NAME_WORDS = new Set([

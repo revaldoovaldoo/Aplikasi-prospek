@@ -380,8 +380,9 @@ async function hasMxRecord(domain) {
 }
 
 const FREE_SEARCH_DAY_KEY = "free_search_day";
-// 240 pencarian/hari = 80 lead x 3 pencarian. Aman di bawah kuota Serper.
-const FREE_SEARCH_DAILY_CAP = 240;
+// 720 pencarian/hari = 240 lead x 3 pencarian. Masih aman di bawah kuota
+// Serper harian, dan cukup agar antrean tidak berhenti total setelah 80 lead.
+const FREE_SEARCH_DAILY_CAP = 720;
 
 async function takeFreeSearchQuota(db, cost = 1) {
   try {
@@ -1002,6 +1003,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const exaAllowed = exaKeySet && !exaCoolingDown && exaUsage.remaining > 0;
   const panelEnv = exaAllowed ? env : { ...env, EXA_API_KEY: "" };
   const freeReady = freeSearchConfigured(env);
+  let panelSkippedForQuota = false;
   if (exaKeySet || freeReady) {
     // Panel memakai sampai tiga pencarian per lead. Kuota gratis dijaga agar
     // tidak habis dalam sehari (Serper 2.500/hari, Tavily 1.000/bulan,
@@ -1010,6 +1012,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     const usage = await getFreeSearchUsage(db);
     const allowed = exaAllowed || usage.remaining >= 3;
     if (!allowed) {
+      panelSkippedForQuota = true;
       console.error("free_search_daily_cap_reached");
       panel.error = "Kuota pencarian gratis hari ini habis. Dicoba lagi besok.";
     }
@@ -1296,6 +1299,16 @@ export async function researchCorporateLead(db, leadId, env = {}) {
       (emailOnSite || (emailDomainMatches && emailInOfficialSource)),
   );
 
+  // Bukti ikatan lama yang masih cocok dengan nama dan nomor yang sama tetap
+  // sah saat riset ulang tidak mendapat kuota pencarian baru. Tujuannya agar
+  // retry tidak menghapus bukti nomor PIC yang sudah pernah lolos verifikasi.
+  const oldBoundEvidence = Boolean(
+    hasBoundPicPhoneEvidence(lead) &&
+      picEvidenceMatchesLead(lead) &&
+      phoneKey(lead.phone) &&
+      phoneKey(lead.phone) === phoneKey(phone) &&
+      sanitizePicName(lead.contactName) === personName,
+  );
   const tails = selectPicPhones(phone, 2)
     .map((candidate) => phoneTail(candidate))
     .filter(Boolean);
@@ -1308,7 +1321,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   // Nomor harus datang dari Contact Finder/Verifier (yang diminta mencari
   // nomor PIC), bukan hanya nomor kantor yang kebetulan ada di lead lama.
   const phoneFromPanel = Boolean(
-    clean(verifier.phone) || clean(contact.phone) || clean(deep.picPhone),
+    clean(verifier.phone) || clean(contact.phone) || clean(deep.picPhone) || oldBoundEvidence,
   );
   // Nomor harus muncul di halaman yang sama dengan nama PIC, bukan sekadar
   // nomor kantor/CS yang ada di website. LinkedIn boleh menjadi sumber nama,
@@ -1328,14 +1341,14 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const phoneVerified = Boolean(
     hasValidPhone(phone) &&
       phoneKey(phone) &&
-      phoneKey(phone) !== companyKey &&
       phoneFromPanel &&
-      (phoneOnSite || phoneInOfficialSource) &&
-      phoneBoundToPerson,
+      (phoneOnSite || phoneInOfficialSource || oldBoundEvidence) &&
+      (phoneBoundToPerson || oldBoundEvidence),
   );
 
   const contactUrl =
     boundPhoneCitation?.url ||
+    (oldBoundEvidence ? lead.contactUrl : "") ||
     citationForPerson(results, personName)?.url ||
     officialCitations[0]?.url ||
     lead.contactUrl ||
@@ -1592,16 +1605,18 @@ export async function researchCorporateLead(db, leadId, env = {}) {
   const now = new Date().toISOString();
   const region = regionCoordinate(lead.city, lead.area);
   const screeningFields = screeningFieldsForResearch(lead, screening);
+  const previousName = sanitizePicName(lead.contactName);
+  const previousRole = sanitizePicRole(lead.contactRole);
   const nextLead = {
     ...lead,
     website: website || lead.website,
     email: email || lead.email,
     phone: phone || lead.phone,
     entityPhone: entityPhone || lead.entityPhone || "",
-    contactName: sanitizePicName(personName),
-    contactRole: sanitizePicRole(role),
-    contactUrl,
-    contactSource,
+    contactName: sanitizePicName(personName) || previousName,
+    contactRole: sanitizePicRole(role) || previousRole,
+    contactUrl: contactUrl || lead.contactUrl || "",
+    contactSource: contactSource || lead.contactSource || "",
     latitude: coordinate?.lat || region?.latitude || 0,
     longitude: coordinate?.lon || region?.longitude || 0,
     coordinateAddress: clean(
@@ -1615,6 +1630,33 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     ...screeningFields,
     screeningCheckedAt: screening.checkedAt || now,
   };
+  // Saat kuota pencarian habis dan riset langsung tidak menghasilkan kontak
+  // baru, jangan hapus nama PIC, jabatan, nomor, e-mail, atau bukti lama.
+  if (
+    panelSkippedForQuota &&
+    !personVerified &&
+    !phoneVerified &&
+    !emailVerified &&
+    previousName &&
+    clean(lead.phone) &&
+    clean(lead.email)
+  ) {
+    const previousEvidence = Array.isArray(lead.validationEvidence)
+      ? lead.validationEvidence
+      : [];
+    nextLead.contactName = previousName;
+    nextLead.contactRole = previousRole || nextLead.contactRole;
+    nextLead.phone = clean(lead.phone);
+    nextLead.email = clean(lead.email);
+    nextLead.entityPhone = clean(lead.entityPhone) || nextLead.entityPhone;
+    nextLead.website = clean(lead.website) || nextLead.website;
+    nextLead.contactUrl = clean(lead.contactUrl) || nextLead.contactUrl;
+    nextLead.contactSource = clean(lead.contactSource) || nextLead.contactSource;
+    nextLead.validationStatus = clean(lead.validationStatus) || status;
+    nextLead.validationEvidence = previousEvidence.length ? previousEvidence : nextLead.validationEvidence;
+    nextLead.validatedAt = clean(lead.validatedAt) || now;
+    nextLead.aiConfidence = Number(lead.aiConfidence || 0) || nextLead.aiConfidence;
+  }
 
   await db
     .prepare(
@@ -1671,6 +1713,7 @@ export async function researchCorporateLead(db, leadId, env = {}) {
     validation: {
       status,
       contactStatus,
+      quotaExhausted: panelSkippedForQuota,
       websiteVerified,
       emailVerified,
       phoneVerified,

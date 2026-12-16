@@ -458,7 +458,7 @@ function RobotPanel({
         </span>
         <span className="robot-chip">
           Pencarian gratis hari ini: {status?.freeSources?.used ?? 0}/
-          {status?.freeSources?.cap ?? 240}
+          {status?.freeSources?.cap ?? 720}
         </span>
         <span
           className="robot-chip"

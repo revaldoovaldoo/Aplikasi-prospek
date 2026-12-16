@@ -1350,20 +1350,22 @@ test("lead tanpa nomor PIC ditolak walau ada nomor perusahaan", async () => {
   assert.equal(result.updated, undefined);
 });
 
-test("nomor HP perusahaan tidak lolos sebagai nomor PIC walau ada bukti lama", async () => {
+test("nomor HP yang juga dipakai perusahaan diterima bila terikat bukti ke PIC", async () => {
   const lead = {
     ...publishReadyLead,
     phone: "081234567890",
     entityPhone: "+62 812-3456-7890",
     contactUrl: "https://contoh.co.id/kontak",
   };
-  assert.equal(buildTelegramMessage(lead as never), "");
+  const message = buildTelegramMessage(lead as never);
+  assert.match(message, /^Nomor PIC : 081234567890$/m);
+  assert.doesNotMatch(message, /HP perusahaan/);
   const result = await publishLeadToProspect(
     emptyProspectDb(),
     "owner-1",
     lead as never,
   );
-  assert.equal(result.added, false);
+  assert.equal(result.added, true, result.reason);
 });
 
 test("nomor HP perusahaan tidak boleh dikirim sebagai nomor PIC", () => {

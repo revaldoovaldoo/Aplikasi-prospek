@@ -753,7 +753,7 @@ async function ensureJobs(db) {
  * tanpa menghabiskan kuota riset.
  */
 async function healPausedJobs(db) {
-  if (!(await maintenanceDue(db, "robot_paused_heal_at", 60 * 60 * 1000))) {
+  if (!(await maintenanceDue(db, "robot_paused_heal_at", 15 * 60 * 1000))) {
     return { requeued: 0 };
   }
   const now = nowIso();
@@ -766,7 +766,8 @@ async function healPausedJobs(db) {
          SELECT lead_id FROM corporate_robot_jobs
          WHERE stage = 'paused' AND attempts >= 3
            AND (status = 'waiting' OR status = 'screening_review')
-         ORDER BY next_run_at ASC
+         ORDER BY CASE WHEN contact_evidence LIKE '%Kuota pencarian gratis%' THEN 0 ELSE 1 END,
+                  next_run_at ASC
          LIMIT 12
        )`,
     )
@@ -1781,20 +1782,14 @@ function phoneKey(value) {
 export function leadReadyForPublish(lead = {}) {
   const rawRole = clean(lead.contactRole);
   const roleOk = Boolean(sanitizePicRole(rawRole)) && isPicRole(rawRole);
-  const picKey = phoneKey(lead.phone);
-  const entityKey = phoneKey(lead.entityPhone);
-  const sameAsCompany = Boolean(picKey && entityKey && picKey === entityKey);
   const picPhoneBound = Boolean(
     validPicPhone(lead.phone) &&
       isMobilePhone(lead.phone) &&
-      !sameAsCompany &&
       hasBoundPicPhoneEvidence(lead) &&
       picEvidenceMatchesLead(lead),
   );
   const entityPhoneOk = Boolean(
-    clean(lead.entityPhone) &&
-      validPicPhone(lead.entityPhone) &&
-      phoneKey(lead.entityPhone) !== picKey,
+    clean(lead.entityPhone) && validPicPhone(lead.entityPhone),
   );
   return Boolean(
     sanitizePicName(lead.contactName) &&
@@ -1835,12 +1830,12 @@ export function buildTelegramMessage(lead) {
   const picKey = phoneKey(lead.phone);
   const entityKey = phoneKey(lead.entityPhone);
   const picBound = Boolean(
-    hasBoundPicPhoneEvidence(lead) &&
-      picEvidenceMatchesLead(lead) &&
-      !(picKey && entityKey && picKey === entityKey),
+    hasBoundPicPhoneEvidence(lead) && picEvidenceMatchesLead(lead),
   );
   const picNumber = picBound ? formatPicPhones(lead.phone, 2) : "";
-  const entityNumber = clean(lead.entityPhone);
+  const rawEntityNumber = clean(lead.entityPhone);
+  // Nomor perusahaan yang sama dengan nomor PIC tidak perlu ditulis dua kali.
+  const entityNumber = rawEntityNumber && phoneKey(rawEntityNumber) !== picKey ? rawEntityNumber : "";
   const entityLabel = isMobilePhone(entityNumber)
     ? "HP perusahaan"
     : "Telp perusahaan";
@@ -3164,7 +3159,8 @@ async function advanceJob(db, row, env, settings, ownerId) {
       contactEvidence = Array.isArray(validation.evidence)
         ? validation.evidence
         : [];
-      attempts += 1;
+      const quotaBlocked = Boolean(validation.quotaExhausted);
+      if (!quotaBlocked) attempts += 1;
 
       // Hasil screening tetap dicatat di lead dan di record Prospek, tetapi
       // tidak lagi menahan pengiriman. Pemilik memilih alur tanpa persetujuan.
@@ -3189,6 +3185,27 @@ async function advanceJob(db, row, env, settings, ownerId) {
         // diantrekan otomatis supaya himpunan lead Telegram dan Prospek tetap
         // identik; kode draft WhatsApp tetap tersimpan untuk dipakai manual.
         continue;
+      }
+
+      if (quotaBlocked) {
+        await updateJob(db, lead.id, {
+          stage: "clarification",
+          status: "needs_validation",
+          contact_status: contactStatus,
+          contact_confidence: contactConfidence,
+          contact_evidence: JSON.stringify(contactEvidence),
+          attempts,
+          last_error:
+            "Kuota pencarian gratis hari ini habis; lead menunggu kuota dipulihkan.",
+          next_run_at: addMinutes(30),
+        });
+        return {
+          found: false,
+          published: 0,
+          prospectAdded: 0,
+          notified,
+          job: await readJob(db, lead.id),
+        };
       }
 
       const exhausted = attempts >= 3;
@@ -5295,12 +5312,16 @@ export async function runCorporateRobot(db, env = {}, options = {}) {
       ];
       for (const stage of stages) {
         if (picked.length >= effectiveLimit) break;
+        const orderClause =
+          stage === "clarification"
+            ? "CASE WHEN j.status = 'qualified' THEN 0 ELSE 1 END, CASE WHEN l.website <> '' THEN 0 ELSE 1 END, j.next_run_at ASC, j.need_score DESC, j.updated_at ASC"
+            : "j.next_run_at ASC, j.need_score DESC, j.updated_at ASC";
         const attempt = await db
           .prepare(
             `${JOB_SELECT}
              WHERE j.next_run_at <= ?
                AND j.stage = ?
-             ORDER BY j.next_run_at ASC, j.need_score DESC, j.updated_at ASC
+             ORDER BY ${orderClause}
              LIMIT ?`,
           )
           .bind(nowIso(), stage, effectiveLimit - picked.length)

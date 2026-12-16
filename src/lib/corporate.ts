@@ -465,7 +465,7 @@ export function normalizeCompanyName(name: string): string {
 const ROBOT_NON_PIC_ROLE_RE =
   /\b(?:resepsionis|receptionist|front\s*desk|front\s*office|customer\s*service|layanan\s+pelanggan|call\s*center|operator|admin(?:istrasi)?|sekretariat|security|satpam|office\s*boy|human\s+resources|hr)\b/i;
 const ROBOT_DECISION_ROLE_RE =
-  /\b(?:chief (?:executive|operating|financial|technology|information) officer|ceo|cto|cio|coo|cfo|owner|pemilik|founder|pendiri|direktur(?: utama)?|director|presiden director|president director|general manager|general manajer|manager|manajer|kepala|head|pimpinan|principal|rektor|rector|(?:(?:it|ict|edp|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)\s+(?:lead|supervisor|koordinator|coordinator))|(?:(?:lead|supervisor|koordinator|coordinator)\s+(?:it|ict|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)))\b/i;
+  /\b(?:chief (?:executive|operating|financial|technology|information) officer|ceo|cto|cio|coo|cfo|owner|pemilik|pengelola|notaris|ppat|founder|pendiri|direktur(?: utama)?|director|presiden director|president director|general manager|general manajer|manager|manajer|kepala|head|pimpinan|principal|rektor|rector|(?:(?:it|ict|edp|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)\s+(?:lead|supervisor|koordinator|coordinator))|(?:(?:lead|supervisor|koordinator|coordinator)\s+(?:it|ict|information technology|teknologi informasi|network|jaringan|purchasing|procurement|pengadaan)))\b/i;
 
 /** Data minimum yang juga dipakai gate publish sebelum menulis Prospek. */
 export function isRobotCompanyPublishable(company: Company): boolean {
