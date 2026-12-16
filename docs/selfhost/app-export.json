@@ -144,8 +144,8 @@
     ]
   },
   "scheduler": {
-    "primary": "GitHub Actions .github/workflows/corporate-robot.yml memanggil /api/corporate/robot/cron-oidc (OIDC, tanpa secret tambahan).",
-    "fallback": "/api/corporate/robot/cron dengan header Authorization: Bearer $ROBOT_CRON_SECRET.",
+    "primary": "Cron Cloudflare di wrangler.selfhost.toml (* * * * 1-6) memanggil Worker setiap menit (Senin–Sabtu).",
+    "fallback": "Workflow GitHub Actions hanya penjadwal cadangan manual; /api/corporate/robot/cron juga tersedia dengan Authorization: Bearer $ROBOT_CRON_SECRET.",
     "localDevOnly": "crons */15 * * * * di wrangler.local.jsonc hanya untuk dev lokal."
   },
   "externalServices": {

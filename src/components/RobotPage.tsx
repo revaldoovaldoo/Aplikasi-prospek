@@ -152,6 +152,8 @@ function RobotPanel({
   onApplyRelabel,
 }: RobotPanelProps) {
   const stats = status?.stats;
+  const findingDiscovery = status?.findingDiscovery ?? null;
+  const findingRecent = status?.findingRecent ?? [];
   const allJobs = status?.jobs ?? [];
   // Lead yang sudah masuk Prospek tidak perlu memenuhi daftar pekerjaan robot.
   const jobs = allJobs.filter((job) => !findCompanyForLead(job.lead, companies));
@@ -632,7 +634,7 @@ function RobotPanel({
       <div className="robot-setup robot-setup-ok">
         <CheckIcon size={15} />
         <span>
-          Scheduler 24/7 aktif melalui GitHub Actions OIDC. Robot berjalan setiap 1
+          Scheduler 24/7 aktif melalui cron Cloudflare. Robot berjalan setiap 1
           menit tanpa membuka halaman ini. Tidak ada tombol jeda atau jalankan manual.
         </span>
       </div>
@@ -653,32 +655,90 @@ function RobotPanel({
               : "Robot akan memproses antrean otomatis pada jadwal berikutnya. Tidak perlu menekan tombol apa pun."}
           </span>
         </div>
-      ) : (
-        <div className="robot-job-teams">
-          {jobTeams.map((team) => (
-            <section className={`robot-job-team robot-job-team-${team.key}`} key={team.key}>
-              <div className="robot-job-team-head">
-                <h4>{team.label}</h4>
-                <span>{team.jobs.length} nama</span>
-              </div>
-              {team.jobs.length === 0 ? (
-                <p className="robot-job-team-empty">{team.empty}</p>
-              ) : (
-                <div className="robot-jobs robot-jobs-team">
-                  {team.jobs.map((job) => (
-                    <RobotJobRow
-                      key={job.lead.id}
-                      job={job}
-                      screeningConfigured={Boolean(status?.screeningConfigured)}
-                      onOpenLead={onOpenLead}
-                    />
-                  ))}
+      ) : null}
+
+      <div className="robot-job-teams">
+        {jobTeams.map((team) => (
+          <section className={`robot-job-team robot-job-team-${team.key}`} key={team.key}>
+            <div className="robot-job-team-head">
+              <h4>{team.label}</h4>
+              <span>
+                {team.key === "finding" && findingRecent.length > 0
+                  ? `${team.jobs.length} aktif · ${findingRecent.length} hasil terbaru`
+                  : `${team.jobs.length} nama`}
+              </span>
+            </div>
+            {team.key === "finding" ? (
+              <div className="robot-finding-activity">
+                <div className="robot-finding-activity-head">
+                  <strong>Aktivitas terakhir</strong>
+                  <span>
+                    Robot {robotTime(status?.lastRunAt)}
+                    {status?.lastRun
+                      ? ` · ${status.lastRun.checked} diperiksa, ${status.lastRun.found} ditemukan`
+                      : ""}
+                  </span>
                 </div>
-              )}
-            </section>
-          ))}
-        </div>
-      )}
+                <p className="robot-finding-discovery">
+                  Pencarian entitas baru {robotTime(findingDiscovery?.at)}
+                  {findingDiscovery?.query ? `: ${findingDiscovery.query}` : "."}
+                  {findingDiscovery?.added !== null && findingDiscovery?.added !== undefined
+                    ? ` · ${findingDiscovery.added} hasil baru`
+                    : ""}
+                  {findingDiscovery?.checked !== null && findingDiscovery?.checked !== undefined
+                    ? ` dari ${findingDiscovery.checked} kandidat cocok`
+                    : ""}
+                  {findingDiscovery?.error ? ` · ${findingDiscovery.error}` : ""}
+                </p>
+                {findingRecent.length > 0 ? (
+                  <div className="robot-finding-results">
+                    <span className="robot-finding-results-title">
+                      Hasil pencarian terbaru
+                    </span>
+                    {findingRecent.map((job) => (
+                      <button
+                        type="button"
+                        className="robot-finding-result"
+                        key={job.lead.id}
+                        onClick={() => onOpenLead(job.lead, job.needEvidence)}
+                        title={job.lastError || "Buka detail lead"}
+                      >
+                        <span>
+                          <strong>{job.lead.name}</strong>
+                          <small>
+                            {categoryLabel(job.lead.category)} · {job.lead.city}
+                          </small>
+                        </span>
+                        <span className="robot-finding-result-meta">
+                          {robotStageLabel(job.stage)} · {robotTime(job.updatedAt)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="robot-job-team-empty">
+                    Belum ada hasil pencarian entitas baru.
+                  </p>
+                )}
+              </div>
+            ) : null}
+            {team.jobs.length === 0 ? (
+              <p className="robot-job-team-empty">{team.empty}</p>
+            ) : (
+              <div className="robot-jobs robot-jobs-team">
+                {team.jobs.map((job) => (
+                  <RobotJobRow
+                    key={job.lead.id}
+                    job={job}
+                    screeningConfigured={Boolean(status?.screeningConfigured)}
+                    onOpenLead={onOpenLead}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        ))}
+      </div>
 
       {status?.publishParity && !status.publishParity.inSync ? (
         <p className="robot-note">
@@ -690,9 +750,9 @@ function RobotPanel({
       ) : null}
 
       <p className="robot-note">
-        Struktur 8 agen: 2 Finding (Profil Entitas memakai website publik gratis,
-        Sinyal Publik memakai Exa Search) berbagi satu antrean, jadi satu entitas
-        tidak dicari dua kali; 4 Klarifikasi &amp; Validasi (Scout, Contact Finder,
+        Struktur 9 agen: 3 Finding (Profil Entitas memakai website publik gratis,
+        Sinyal Publik memakai Exa Search, Pencari Entitas Baru memakai OpenStreetMap)
+        berbagi satu antrean, jadi satu entitas tidak dicari dua kali; 4 Klarifikasi &amp; Validasi (Scout, Contact Finder,
         Verifier, Screening &amp; Gate) saling memeriksa nama PIC, nomor PIC, e-mail
         PIC, website, dan koordinat; 2 Publish bekerja dengan gate yang sama —
         Kurir Telegram mengirim laporan tujuh baris berstatus Need to call, Penulis

@@ -368,6 +368,16 @@ export interface CorporateRobotFreeSources {
   remaining?: number;
 }
 
+export interface CorporateFindingDiscovery {
+  at: string;
+  query: string;
+  city: string;
+  category: string;
+  added: number | null;
+  checked: number | null;
+  error: string;
+}
+
 export interface CorporateRobotStatus {
   enabled: boolean;
   autoPublish: boolean;
@@ -398,6 +408,8 @@ export interface CorporateRobotStatus {
     notified: number;
     error: string;
   } | null;
+  findingDiscovery?: CorporateFindingDiscovery | null;
+  findingRecent?: CorporateRobotJob[];
   stats: CorporateRobotStats;
   outbox?: CorporateRobotOutbox;
   /** Kesamaan hasil dua agen Publish: Telegram dan Prospek. */

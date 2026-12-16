@@ -4091,6 +4091,54 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     }),
   );
   const jobs = teamRows.flat();
+  // Aktivitas Finding tetap terlihat walau job baru langsung pindah ke
+  // Klarifikasi. Ringkasan disimpan oleh pencari entitas baru; hasil terbaru
+  // diambil dari job yang paling baru dibuat.
+  let findingDiscovery = null;
+  const rawDiscovery = await readMeta(db, "finding_discovery_last").catch(() => "");
+  if (rawDiscovery) {
+    try {
+      const parsed = JSON.parse(rawDiscovery);
+      if (parsed && typeof parsed === "object") {
+        findingDiscovery = {
+          at: clean(parsed.at),
+          query: clean(parsed.query),
+          city: clean(parsed.city),
+          category: clean(parsed.category),
+          added: Number.isFinite(Number(parsed.added)) ? Number(parsed.added) : null,
+          checked: Number.isFinite(Number(parsed.checked)) ? Number(parsed.checked) : null,
+          error: clean(parsed.error),
+        };
+      }
+    } catch {
+      findingDiscovery = null;
+    }
+  }
+  if (!findingDiscovery) {
+    const at = await readMeta(db, "finding_discovery_at").catch(() => "");
+    if (at) {
+      const cursorRow = await readMeta(db, "finding_discovery_cursor").catch(() => "0");
+      const cursor = Math.max(0, Math.floor(Number(cursorRow) || 0));
+      const target = findingDiscoveryQuery(Math.max(0, cursor - 1));
+      findingDiscovery = {
+        at,
+        query: target.query,
+        city: target.city,
+        category: target.category,
+        added: null,
+        checked: null,
+        error: "",
+      };
+    }
+  }
+  const recentRows = await db
+    .prepare(
+      `${JOB_SELECT}
+       ORDER BY j.created_at DESC, j.updated_at DESC
+       LIMIT 8`,
+    )
+    .all();
+  const findingRecent = (recentRows.results ?? []).map(rowToJob);
   const lastRun = await db
     .prepare(
       "SELECT started_at, finished_at, checked, found, published, notified, error FROM corporate_robot_runs ORDER BY started_at DESC LIMIT 1",
@@ -4136,7 +4184,7 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
     "Exa dibatasi 40 pencarian per hari dan otomatis berhenti 24 jam setelah kuota habis. Sumber gratis (Serper, Tavily, Firecrawl, OpenStreetMap) dipakai lebih dulu, jadi kredit Exa bertahan lama tanpa membayar.",
   );
   notes.push(
-    "Scheduler 24/7 memakai GitHub Actions OIDC; tidak perlu repository secret tambahan.",
+    "Scheduler 24/7 memakai cron Cloudflare setiap menit (Senin–Sabtu); tidak perlu secret tambahan.",
   );
   notes.push(
     "Struktur 9 agen: 3 Finding (Profil Entitas, Sinyal Publik, Pencari Entitas Baru), 4 Klarifikasi & Validasi (Scout, Contact Finder, Verifier, Screening & Gate), 2 Publish (Kurir Telegram, Penulis Prospek). Penilai Kebutuhan, OpenOSINT, dan daftar sanksi dipakai sebagai tool di dalam tim, bukan agen tambahan.",
@@ -4209,6 +4257,8 @@ export async function getRobotStatus(db, env = {}, ownerId = "") {
           error: lastRun.error || "",
         }
       : null,
+    findingDiscovery,
+    findingRecent,
     stats,
     outbox,
     prospectSync,
@@ -4549,6 +4599,21 @@ export async function runFindingDiscovery(db, env = {}, options = {}) {
   if (!city) {
     return { skipped: true, added: 0, reason: "Kota tidak dikenal." };
   }
+  const recordDiscovery = (payload) =>
+    writeMeta(
+      db,
+      "finding_discovery_last",
+      JSON.stringify({
+        at: nowIso(),
+        query: target.query,
+        city: target.city,
+        category: target.category,
+        added: 0,
+        checked: 0,
+        error: "",
+        ...payload,
+      }),
+    ).catch(() => undefined);
   try {
     const url = new URL(NOMINATIM_SEARCH_URL);
     url.searchParams.set("q", target.query);
@@ -4571,20 +4636,24 @@ export async function runFindingDiscovery(db, env = {}, options = {}) {
     });
     if (!response.ok) {
       console.error("finding_discovery_nominatim_error", response.status);
+      const error = `Nominatim HTTP ${response.status}.`;
+      await recordDiscovery({ error });
       return {
         skipped: false,
         added: 0,
         query: target.query,
-        error: `Nominatim HTTP ${response.status}.`,
+        error,
       };
     }
     const rows = await response.json().catch(() => null);
     if (!Array.isArray(rows)) {
+      const error = "Nominatim mengembalikan data tidak valid.";
+      await recordDiscovery({ error });
       return {
         skipped: false,
         added: 0,
         query: target.query,
-        error: "Nominatim mengembalikan data tidak valid.",
+        error,
       };
     }
     const limit = Math.max(1, Math.min(10, Number(options.limit) || 8));
@@ -4646,6 +4715,7 @@ export async function runFindingDiscovery(db, env = {}, options = {}) {
     await writeMeta(db, "finding_discovery_cursor", String(cursor + 1)).catch(
       () => undefined,
     );
+    await recordDiscovery({ added, checked });
     return {
       skipped: false,
       added,
@@ -4657,6 +4727,7 @@ export async function runFindingDiscovery(db, env = {}, options = {}) {
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown error";
     console.error("finding_discovery_error", message);
+    await recordDiscovery({ error: message });
     return {
       skipped: false,
       added: 0,
