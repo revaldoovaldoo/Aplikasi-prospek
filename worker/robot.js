@@ -1448,10 +1448,30 @@ async function enqueueTelegramOutbox(db, leadId, messageType = TELEGRAM_MESSAGE_
     )
     .bind(id, leadId, messageType, now, now)
     .run();
-  return db
+  let outbox = await db
     .prepare("SELECT * FROM corporate_telegram_outbox WHERE id = ?")
     .bind(id)
     .first();
+  // Outbox yang dibatalkan saat cleanup boleh dikirim lagi setelah lead lolos
+  // gate. Tanpa ini pesan baru tidak pernah masuk antrean karena id outbox
+  // sudah ada dengan status cancelled.
+  if (outbox?.status === "cancelled") {
+    await db
+      .prepare(
+        `UPDATE corporate_telegram_outbox
+         SET status = 'pending', attempts = 0, claimed_at = '', sent_at = '',
+             telegram_message_id = '', last_error = '', next_attempt_at = '',
+             last_attempt_at = '', review_reason = '', updated_at = ?
+         WHERE id = ? AND status = 'cancelled'`,
+      )
+      .bind(now, id)
+      .run();
+    outbox = await db
+      .prepare("SELECT * FROM corporate_telegram_outbox WHERE id = ?")
+      .bind(id)
+      .first();
+  }
+  return outbox;
 }
 
 /** Melengkapi outbox untuk lead lama yang belum punya baris outbox. */
@@ -3269,10 +3289,28 @@ async function advanceJob(db, row, env, settings, ownerId) {
       }
       // Agen Publish 1 — hanya mengirim Telegram. Tidak menulis Prospek.
       const telegram = await sendPublishTelegram(db, row, env, settings, lead);
-      if (telegram.ok) {
-        row = { ...row, telegram_sent_at: telegram.sentAt };
-        if (!telegram.alreadySent) notified = 1;
+      if (!telegram.ok) {
+        await updateJob(db, lead.id, {
+          stage: "publish_telegram",
+          status: "ready_to_publish",
+          contact_status: contactStatus,
+          contact_confidence: contactConfidence,
+          contact_evidence: JSON.stringify(contactEvidence),
+          attempts,
+          last_error:
+            telegram.error || "Telegram belum terkirim; akan dicoba lagi.",
+          next_run_at: addMinutes(RESEARCH_RETRY_MINUTES),
+        });
+        return {
+          found: false,
+          published: 0,
+          prospectAdded: 0,
+          notified,
+          job: await readJob(db, lead.id),
+        };
       }
+      row = { ...row, telegram_sent_at: telegram.sentAt };
+      if (!telegram.alreadySent) notified = 1;
 
       stage = "publish_prospect";
       await updateJob(db, lead.id, {
